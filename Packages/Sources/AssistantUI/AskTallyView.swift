@@ -40,10 +40,11 @@ public struct AskTallyView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
     @State private var photoSelection: [PhotosPickerItem] = []
+    @State private var isComposerFocused = false
     #else
     @State private var isShowingFileImporter = false
-    #endif
     @FocusState private var isComposerFocused: Bool
+    #endif
 
     private let bottomAnchorID = "ask-tally-bottom-anchor"
 
@@ -239,8 +240,7 @@ public struct AskTallyView: View {
         }
         #if os(macOS)
         .onPasteCommand(of: [.image, .fileURL]) { providers in
-            guard canAttachImages else { return }
-            _ = attachImages(from: providers)
+            pasteImages(from: providers)
         }
         .fileImporter(isPresented: $isShowingFileImporter, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
@@ -1018,6 +1018,39 @@ public struct AskTallyView: View {
 
     // MARK: - Pro Floating Composer Bar (Mic inside input box, swipe down to dismiss keyboard)
 
+    @ViewBuilder
+    private func composerInput(lang: AppLanguage) -> some View {
+        let placeholder = L10n.text(
+            lang, en: "Message Tally…", vi: "Nhắn cho Tally…", zh: "给 Tally 发消息…"
+        )
+        #if os(iOS)
+        ChatPasteTextView(
+            text: $draft, isFocused: $isComposerFocused, placeholder: placeholder, onImagePaste: pasteImages
+        )
+        .overlay(alignment: .topLeading) {
+            if draft.isEmpty {
+                Text(placeholder)
+                    .font(.appBody)
+                    .foregroundStyle(Color(uiColor: .placeholderText))
+                    .lineLimit(1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        #else
+        TextField(placeholder, text: $draft, axis: .vertical)
+            .font(.appBody)
+            .lineLimit(1...6)
+            .focused($isComposerFocused)
+            .background {
+                ChatPasteShortcut {
+                    guard isComposerFocused else { return false }
+                    return pasteImagesFromPasteboard()
+                }
+            }
+        #endif
+    }
+
     private func composerBar(lang: AppLanguage) -> some View {
         let hasContent = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
         let canSend = settings.isAIReady && hasContent && preparingCount == 0 && !dictation.isRecording
@@ -1060,21 +1093,9 @@ public struct AskTallyView: View {
                     attachButton(lang: lang)
                         .padding(.bottom, 5)
 
-                    TextField(
-                        L10n.text(
-                            lang,
-                            en: "Message Tally…",
-                            vi: "Nhắn cho Tally…",
-                            zh: "给 Tally 发消息…"
-                        ),
-                        text: $draft,
-                        axis: .vertical
-                    )
-                    .font(.appBody)
-                    .lineLimit(1...6)
-                    .focused($isComposerFocused)
-                    .padding(.vertical, 12)
-                    .disabled(!settings.isAIReady)
+                    composerInput(lang: lang)
+                        .padding(.vertical, 12)
+                        .disabled(!settings.isAIReady)
 
                     HStack(spacing: 2) {
                         dictationLanguageMenu(lang: lang)
@@ -1213,9 +1234,7 @@ public struct AskTallyView: View {
         return { store?.load(id) }
     }
 
-    /// Attach control: photo library on iPhone/iPad, file picker on Mac (plus drag-and-drop and
-    /// paste on the whole sheet). Disabled with a short explanation when the on-device Apple
-    /// Intelligence backend (text only) would answer.
+    /// Attach control: photo library on iPhone/iPad and file picker on Mac.
     @ViewBuilder
     private func attachButton(lang: AppLanguage) -> some View {
         let enabled = settings.isAIReady && canAttachImages && !assistant.isStreaming
@@ -1256,12 +1275,28 @@ public struct AskTallyView: View {
             .help(L10n.text(lang, en: "Attach images (or drag & drop / paste them here)", vi: "Đính kèm ảnh (hoặc kéo thả / dán vào đây)", zh: "附加图片（也可拖放或粘贴到此处）"))
             .contextMenu {
                 Button(L10n.text(lang, en: "Paste Image", vi: "Dán ảnh", zh: "粘贴图片")) {
-                    pasteImagesFromPasteboard()
+                    if !pasteImagesFromPasteboard() {
+                        attachNote = L10n.text(lang, en: "There's no image on the clipboard.", vi: "Bộ nhớ tạm không có ảnh.", zh: "剪贴板中没有图片。")
+                    }
                 }
             }
             .accessibilityLabel(accessibility)
             #endif
         }
+    }
+
+    private func pasteImages(from providers: [NSItemProvider]) {
+        guard canPasteImages() else { return }
+        _ = attachImages(from: providers)
+    }
+
+    private func canPasteImages() -> Bool {
+        guard settings.isAIReady else { return false }
+        guard canAttachImages else {
+            attachNote = AssistantService.imagesUnsupportedMessage(in: settings.language)
+            return false
+        }
+        return true
     }
 
     /// Loads image data from drag-and-drop or paste providers (image data or image files).
@@ -1279,8 +1314,11 @@ public struct AskTallyView: View {
 
     private static func loadImageData(from provider: NSItemProvider) async -> Data? {
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            let type = provider.registeredTypeIdentifiers.first {
+                UTType($0)?.conforms(to: .image) == true
+            } ?? UTType.image.identifier
             return await withCheckedContinuation { continuation in
-                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
                     continuation.resume(returning: data)
                 }
             }
@@ -1296,26 +1334,23 @@ public struct AskTallyView: View {
     }
 
     #if os(macOS)
-    private func pasteImagesFromPasteboard() {
+    private func pasteImagesFromPasteboard() -> Bool {
         let pasteboard = NSPasteboard.general
         let slots = ImageUploadPolicy.remainingSlots(current: pendingImages.count + preparingCount)
         var loaders: [@Sendable () async -> Data?] = []
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingContentsConformToTypes: [UTType.image.identifier]]) as? [URL] {
-            loaders += urls.map { url in { @Sendable in try? Data(contentsOf: url) } }
-        }
-        if loaders.isEmpty {
-            for type in [NSPasteboard.PasteboardType.png, .tiff, NSPasteboard.PasteboardType(UTType.jpeg.identifier)] {
-                if let data = pasteboard.data(forType: type) {
-                    loaders.append { @Sendable in data }
-                    break
-                }
+        for item in pasteboard.pasteboardItems ?? [] {
+            if let value = item.string(forType: .fileURL), let url = URL(string: value),
+               url.isFileURL, UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+                loaders.append { try? Data(contentsOf: url) }
+            } else if let type = item.types.first(where: { UTType($0.rawValue)?.conforms(to: .image) == true }),
+                      let data = item.data(forType: type) {
+                loaders.append { data }
             }
+            if loaders.count >= max(1, slots) { break }
         }
-        if loaders.isEmpty {
-            attachNote = L10n.text(settings.language, en: "There's no image on the clipboard.", vi: "Bộ nhớ tạm không có ảnh.", zh: "剪贴板中没有图片。")
-            return
-        }
-        prepareImages(Array(loaders.prefix(slots)))
+        guard !loaders.isEmpty else { return false }
+        if canPasteImages() { prepareImages(Array(loaders.prefix(slots))) }
+        return true
     }
     #endif
 
