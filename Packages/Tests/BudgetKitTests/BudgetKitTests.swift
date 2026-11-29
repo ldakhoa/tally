@@ -146,7 +146,7 @@ final class BudgetKitTests: XCTestCase {
 
     func testMonthlySnapshotAndWebBackupRoundTrip() throws {
         let tx1 = TransactionRecord(id: "t1", name: "Salary", amountMinor: 480_000, type: .income, category: .salary, dayKey: "2026-11-02", memberID: "me", memberName: "Khoa")
-        let tx2 = TransactionRecord(id: "t2", name: "Groceries", amountMinor: 92_400, type: .expense, category: .food, dayKey: "2026-11-10", memberID: "wife", memberName: "Wife")
+        let tx2 = TransactionRecord(id: "t2", name: "Groceries", amountMinor: 92_400, type: .expense, category: .food, dayKey: "2026-11-10", minuteOfDay: 18 * 60 + 30, memberID: "wife", memberName: "Wife")
         let budget = BudgetLimitRecord(monthKey: "2026-11", category: .food, limitMinor: 150_000)
         let goal = SavingsGoalRecord(id: "g1", name: "Emergency", icon: .shield, targetMinor: 1_000_000, savedMinor: 650_000)
 
@@ -161,8 +161,25 @@ final class BudgetKitTests: XCTestCase {
         let decoded = try WebBackupCodec.decode(data)
         XCTAssertEqual(decoded.currency, .sgd)
         XCTAssertEqual(decoded.transactions.count, 2)
+        XCTAssertNil(decoded.transactions.first { $0.id == "t1" }?.minuteOfDay)
+        XCTAssertEqual(decoded.transactions.first { $0.id == "t2" }?.minuteOfDay, tx2.minuteOfDay)
         XCTAssertEqual(decoded.budgets.count, 1)
         XCTAssertEqual(decoded.goals.count, 1)
+    }
+
+    func testGroupsOrderByTransactionTimeWithCreationTimeAsFallback() {
+        let day = "2026-11-10"
+        let firstCreated = Date(timeIntervalSince1970: 100)
+        let lastCreated = Date(timeIntervalSince1970: 200)
+        var morning = TransactionRecord(name: "Coffee", amountMinor: 500, type: .expense, category: .food, dayKey: day, minuteOfDay: 0, createdAt: firstCreated)
+        let evening = TransactionRecord(name: "Dinner", amountMinor: 2_000, type: .expense, category: .food, dayKey: day, minuteOfDay: 18 * 60, createdAt: firstCreated)
+        let legacy = TransactionRecord(name: "Groceries", amountMinor: 3_000, type: .expense, category: .food, dayKey: day, createdAt: lastCreated)
+
+        let timed = MonthlySnapshot.groupByDay([legacy, morning, evening])
+        XCTAssertEqual(timed.first?.transactions.map(\.id), [evening.id, morning.id, legacy.id])
+        morning.minuteOfDay = nil
+        let partial = MonthlySnapshot.groupByDay([legacy, morning, evening])
+        XCTAssertEqual(partial.first?.transactions.map(\.id), [evening.id, legacy.id, morning.id])
     }
 
     func testPeriodSnapshotFilteringForDayAndRange() {

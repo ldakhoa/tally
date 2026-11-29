@@ -8,6 +8,7 @@ public struct PlanPaymentContent: Codable, Hashable, Sendable {
     public var type: TransactionType
     public var category: CategoryID
     public var dayKey: String
+    public var minuteOfDay: Int?
     public var createdAt: Date
     public var note: String
     public var source: TransactionSource
@@ -23,6 +24,7 @@ public struct PlanPaymentContent: Codable, Hashable, Sendable {
         type: TransactionType = .expense,
         category: CategoryID,
         dayKey: String,
+        minuteOfDay: Int? = nil,
         createdAt: Date,
         note: String = "",
         source: TransactionSource = .manual,
@@ -37,6 +39,7 @@ public struct PlanPaymentContent: Codable, Hashable, Sendable {
         self.type = type
         self.category = category
         self.dayKey = dayKey
+        self.minuteOfDay = minuteOfDay
         self.createdAt = createdAt
         self.note = note
         self.source = source
@@ -54,6 +57,7 @@ public struct PlanPaymentContent: Codable, Hashable, Sendable {
             type: record.type,
             category: record.category,
             dayKey: record.dayKey,
+            minuteOfDay: record.minuteOfDay,
             createdAt: record.createdAt,
             note: record.note,
             source: record.source,
@@ -184,6 +188,7 @@ extension TransactionRecord {
             record.type = content.type
             record.category = content.category
             record.dayKey = content.dayKey
+            record.minuteOfDay = content.minuteOfDay
             record.createdAt = content.createdAt
             record.note = content.note
             record.source = content.source

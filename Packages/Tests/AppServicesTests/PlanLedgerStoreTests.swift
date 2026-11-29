@@ -122,6 +122,28 @@ final class PlanLedgerStoreTests: XCTestCase {
         XCTAssertEqual(store.transactions.first { $0.id == paymentID }?.isDeleted, true)
     }
 
+    func testTimeEditOnScheduledPaymentSurvivesSaveAndBackup() throws {
+        let store = try makeStore()
+        let plan = pastPlan()
+        store.applyRemotePlans([plan])
+        var payment = try XCTUnwrap(live(store, planID: plan.id).first)
+        XCTAssertNil(payment.minuteOfDay)
+        payment.minuteOfDay = 0
+        store.saveTransaction(payment, notifyCloud: false)
+
+        let saved = try XCTUnwrap(store.transactions.first { $0.id == payment.id })
+        XCTAssertEqual(saved.minuteOfDay, 0)
+        XCTAssertEqual(saved.paymentState?.user?.content.minuteOfDay, 0)
+        XCTAssertEqual(saved.createdAt, payment.createdAt)
+
+        let backup = try WebBackupCodec.encode(
+            currency: .sgd, transactions: [saved], budgets: [], goals: [], plans: [plan]
+        )
+        let restored = try XCTUnwrap(WebBackupCodec.decode(backup).transactions.first { $0.id == payment.id })
+        XCTAssertEqual(restored.minuteOfDay, 0)
+        XCTAssertTrue(restored.hasUserPaymentWrite)
+    }
+
     // MARK: B — double conversion
 
     func testConvertingSameExpenseOnTwoDevicesYieldsOnePlan() throws {

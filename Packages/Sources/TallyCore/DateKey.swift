@@ -13,6 +13,25 @@ public enum DateKey {
         return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
     }
 
+    public static func minuteOfDay(from date: Date, timeZone: TimeZone = .current) -> Int {
+        var calendar = Self.calendar
+        calendar.timeZone = timeZone
+        let time = calendar.dateComponents([.hour, .minute], from: date)
+        return (time.hour ?? 0) * 60 + (time.minute ?? 0)
+    }
+
+    /// A reference date for displaying a time of day in UTC, independent of the transaction date.
+    public static func date(fromMinuteOfDay minute: Int) -> Date? {
+        guard (0..<1440).contains(minute) else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(minute * 60))
+    }
+
+    public static func formatTime(_ minuteOfDay: Int, language: AppLanguage) -> String? {
+        date(fromMinuteOfDay: minuteOfDay)?.formatted(
+            Date.FormatStyle(locale: language.locale, timeZone: .gmt).hour().minute()
+        )
+    }
+
     public static func monthKey(from date: Date) -> String {
         let comps = calendar.dateComponents([.year, .month], from: date)
         return String(format: "%04d-%02d", comps.year ?? 2026, comps.month ?? 1)

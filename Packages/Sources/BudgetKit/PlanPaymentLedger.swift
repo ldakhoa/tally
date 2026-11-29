@@ -137,6 +137,7 @@ public enum PlanPaymentLedger {
             // the schedule controls.
             let matches = !tx.isDeleted
                 && tx.amountMinor == scheduled.amountMinor && tx.dayKey == scheduled.dayKey
+                && tx.minuteOfDay == scheduled.minuteOfDay
                 && tx.name == scheduled.name && tx.category == scheduled.category && tx.type == scheduled.type
                 && tx.memberID == scheduled.memberID && tx.memberName == scheduled.memberName
                 && tx.note == scheduled.note

@@ -382,6 +382,12 @@ public struct TransactionRow: View {
                 }
 
                 HStack(spacing: 5) {
+                    if let minute = transaction.minuteOfDay,
+                       let time = DateKey.formatTime(minute, language: settings.language) {
+                        Text("\(time) ·")
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
                     Text(metadataSubtitle)
                         .lineLimit(1)
                         .truncationMode(.tail)

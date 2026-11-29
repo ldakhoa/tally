@@ -15,6 +15,7 @@ public struct TallyBackupDocument: Codable, Hashable, Sendable {
         public var memberID: String?
         public var memberName: String?
         /// Native-app extensions (absent in Tally Web backups).
+        public var minuteOfDay: Int?
         public var planID: String?
         public var planPaymentIndex: Int?
         public var originalAmount: Int64?
@@ -111,6 +112,7 @@ public enum WebBackupCodec {
                 source: tx.source == .manual ? nil : tx.source.rawValue,
                 memberID: tx.memberID,
                 memberName: tx.memberName.isEmpty ? nil : tx.memberName,
+                minuteOfDay: tx.minuteOfDay,
                 planID: tx.planID,
                 planPaymentIndex: tx.planPaymentIndex,
                 originalAmount: tx.originalAmountMinor,
@@ -208,6 +210,7 @@ public enum WebBackupCodec {
                 type: type,
                 category: category,
                 dayKey: item.date,
+                minuteOfDay: item.minuteOfDay.flatMap { (0..<1440).contains($0) ? $0 : nil },
                 createdAt: DateKey.date(fromDayKey: item.date) ?? now,
                 note: item.note ?? "",
                 source: source,

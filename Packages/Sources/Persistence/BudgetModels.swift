@@ -11,6 +11,7 @@ public final class SDTransaction {
     public var typeRaw: String
     public var categoryRaw: String
     public var dayKey: String
+    public var minuteOfDay: Int?
     public var createdAt: Date
     public var note: String
     public var sourceRaw: String
@@ -38,6 +39,7 @@ public final class SDTransaction {
         self.typeRaw = record.type.rawValue
         self.categoryRaw = record.category.rawValue
         self.dayKey = record.dayKey
+        self.minuteOfDay = record.minuteOfDay
         self.createdAt = record.createdAt
         self.note = record.note
         self.sourceRaw = record.source.rawValue
@@ -61,6 +63,7 @@ public final class SDTransaction {
         typeRaw = record.type.rawValue
         categoryRaw = record.category.rawValue
         dayKey = record.dayKey
+        minuteOfDay = record.minuteOfDay
         createdAt = record.createdAt
         note = record.note
         sourceRaw = record.source.rawValue
@@ -86,6 +89,7 @@ public final class SDTransaction {
             type: TransactionType(rawValue: typeRaw) ?? .expense,
             category: CategoryID(rawValue: categoryRaw) ?? .other,
             dayKey: dayKey,
+            minuteOfDay: minuteOfDay,
             createdAt: createdAt,
             note: note,
             source: TransactionSource(rawValue: sourceRaw) ?? .manual,

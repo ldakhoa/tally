@@ -341,6 +341,8 @@ public struct TransactionRecord: Codable, Identifiable, Hashable, Sendable {
     public var category: CategoryID
     /// `YYYY-MM-DD`
     public var dayKey: String
+    /// Local transaction time in minutes after midnight, or `nil` when unknown.
+    public var minuteOfDay: Int?
     public var createdAt: Date
     public var note: String
     public var source: TransactionSource
@@ -377,6 +379,7 @@ public struct TransactionRecord: Codable, Identifiable, Hashable, Sendable {
         type: TransactionType,
         category: CategoryID,
         dayKey: String,
+        minuteOfDay: Int? = nil,
         createdAt: Date = Date(),
         note: String = "",
         source: TransactionSource = .manual,
@@ -399,6 +402,7 @@ public struct TransactionRecord: Codable, Identifiable, Hashable, Sendable {
         self.type = type
         self.category = category
         self.dayKey = dayKey
+        self.minuteOfDay = minuteOfDay
         self.createdAt = createdAt
         self.note = note
         self.source = source

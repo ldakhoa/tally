@@ -109,10 +109,7 @@ public struct MonthlySnapshot: Hashable, Sendable, SalaryBearing {
         let filtered = activeTransactions
             .filter { period.contains(dayKey: $0.dayKey) }
             .filter { memberFilter == nil || $0.memberID == memberFilter }
-            .sorted { lhs, rhs in
-                if lhs.dayKey != rhs.dayKey { return lhs.dayKey > rhs.dayKey }
-                return lhs.createdAt > rhs.createdAt
-            }
+            .sorted(by: newestFirst)
 
         var income: Int64 = 0
         var spending: Int64 = 0
@@ -252,7 +249,7 @@ public struct MonthlySnapshot: Hashable, Sendable, SalaryBearing {
             buckets[tx.dayKey, default: []].append(tx)
         }
         return buckets.keys.sorted(by: >).map { day in
-            let items = (buckets[day] ?? []).sorted { $0.createdAt > $1.createdAt }
+            let items = (buckets[day] ?? []).sorted(by: newestFirst)
             let spent = items.filter { $0.type == .expense }.reduce(Int64(0)) { $0 + $1.amountMinor }
             let inc = items.filter { $0.type == .income }.reduce(Int64(0)) { $0 + $1.amountMinor }
             return DailyTransactionGroup(
@@ -263,5 +260,9 @@ public struct MonthlySnapshot: Hashable, Sendable, SalaryBearing {
                 includesSalary: SalaryPrivacy.containsSalary(items)
             )
         }
+    }
+
+    private static func newestFirst(_ lhs: TransactionRecord, _ rhs: TransactionRecord) -> Bool {
+        (lhs.dayKey, lhs.minuteOfDay ?? -1, lhs.createdAt) > (rhs.dayKey, rhs.minuteOfDay ?? -1, rhs.createdAt)
     }
 }

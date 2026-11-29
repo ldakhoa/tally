@@ -31,6 +31,7 @@ public struct TransactionEditorSheet: View {
     @State private var type: TransactionType = .expense
     @State private var category: CategoryID = .food
     @State private var dayKey: String = DateKey.dayKey(from: Date())
+    @State private var minuteOfDay: Int?
     @State private var showingDatePicker = false
     @State private var note: String = ""
     @State private var showNoteField = false
@@ -164,16 +165,18 @@ public struct TransactionEditorSheet: View {
             }
             .sheet(isPresented: $showingDatePicker) {
                 NavigationStack {
-                    HorizonSingleDateCalendarView(
-                        selectedDayKey: $dayKey,
-                        language: lang,
-                        currency: settings.currency,
-                        dailyTotals: store.dailyCalendarTotals
-                    ) { _ in
-                        showingDatePicker = false
+                    VStack(spacing: 0) {
+                        transactionTimeRow(lang: lang)
+                        Divider().overlay(Color.hairline)
+                        HorizonSingleDateCalendarView(
+                            selectedDayKey: $dayKey,
+                            language: lang,
+                            currency: settings.currency,
+                            dailyTotals: store.dailyCalendarTotals
+                        )
                     }
                     .pageBackground()
-                    .cozySheetToolbar(title: L10n.text(lang, en: "Select date", vi: "Chọn ngày", zh: "选择日期")) {
+                    .cozySheetToolbar(title: dateAndTimeTitle(lang: lang)) {
                         Button(L10n.text(lang, en: "Done", vi: "Xong", zh: "完成")) {
                             showingDatePicker = false
                         }
@@ -559,15 +562,16 @@ public struct TransactionEditorSheet: View {
 
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // Date pill
+                // Date and time pill
                 Button {
                     focusedField = nil
                     showingDatePicker = true
                 } label: {
                     HStack(spacing: 6) {
                         CozyUIIcon(.calendar, size: 14, color: Color.textSecondary)
-                        Text(DateKey.formatFullDay(dayKey, language: lang))
+                        Text(dateAndTimeLabel(lang: lang))
                             .font(.appCaption.weight(.semibold))
+                            .monospacedDigit()
                             .foregroundStyle(Color.textPrimary)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -577,6 +581,8 @@ public struct TransactionEditorSheet: View {
                     .overlay(Capsule().strokeBorder(Color.hairline, lineWidth: 1))
                 }
                 .buttonStyle(.themedPlain)
+                .accessibilityLabel(dateAndTimeTitle(lang: lang))
+                .accessibilityValue(dateAndTimeLabel(lang: lang))
 
                 // Household member menu pill
                 if showMemberPicker {
@@ -641,6 +647,59 @@ public struct TransactionEditorSheet: View {
             }
             .padding(.horizontal, 2)
         }
+    }
+
+    private func dateAndTimeTitle(lang: AppLanguage) -> String {
+        L10n.text(lang, en: "Date and time", vi: "Ngày và giờ", zh: "日期和时间")
+    }
+
+    private func dateAndTimeLabel(lang: AppLanguage) -> String {
+        let day = DateKey.formatFullDay(dayKey, language: lang)
+        guard let minuteOfDay, let time = DateKey.formatTime(minuteOfDay, language: lang) else { return day }
+        return "\(day) · \(time)"
+    }
+
+    private func transactionTimeRow(lang: AppLanguage) -> some View {
+        let timeTitle = L10n.text(lang, en: "Time", vi: "Giờ", zh: "时间")
+        return HStack(spacing: 12) {
+            Text(timeTitle)
+                .font(.appControl)
+                .foregroundStyle(Color.textPrimary)
+            Spacer(minLength: 8)
+            if let minuteOfDay, let time = DateKey.date(fromMinuteOfDay: minuteOfDay) {
+                DatePicker(
+                    timeTitle,
+                    selection: Binding(
+                        get: { self.minuteOfDay.flatMap(DateKey.date(fromMinuteOfDay:)) ?? time },
+                        set: { self.minuteOfDay = DateKey.minuteOfDay(from: $0, timeZone: .gmt) }
+                    ),
+                    displayedComponents: .hourAndMinute
+                )
+                .datePickerStyle(.compact)
+                .labelsHidden()
+                .fixedSize()
+                .environment(\.locale, lang.locale)
+                .environment(\.timeZone, .gmt)
+
+                Button {
+                    self.minuteOfDay = nil
+                } label: {
+                    CozyUIIcon(.xmarkCircle, size: 18, color: Color.textSecondary)
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.themedPlain)
+                .accessibilityLabel(L10n.text(lang, en: "Remove time", vi: "Xóa giờ", zh: "移除时间"))
+            } else {
+                Button {
+                    minuteOfDay = DateKey.minuteOfDay(from: Date())
+                } label: {
+                    Text(L10n.text(lang, en: "Add time", vi: "Thêm giờ", zh: "添加时间"))
+                }
+                .pillButton()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
 
     private func noteInputCard(lang: AppLanguage) -> some View {
@@ -913,6 +972,7 @@ public struct TransactionEditorSheet: View {
             type = existing.type
             category = existing.category
             dayKey = existing.dayKey
+            minuteOfDay = existing.minuteOfDay
             note = existing.note
             showNoteField = !existing.note.isEmpty
             selectedMemberID = existing.memberID
@@ -923,7 +983,9 @@ public struct TransactionEditorSheet: View {
             preservedForeign = nil
             selectedMemberID = settings.currentMember.id
             selectedMemberName = settings.currentMember.name
-            dayKey = store.selectedPeriod.defaultNewTransactionDayKey()
+            let now = Date()
+            dayKey = store.selectedPeriod.defaultNewTransactionDayKey(referenceDate: now)
+            minuteOfDay = dayKey == DateKey.dayKey(from: now) ? DateKey.minuteOfDay(from: now) : nil
         }
     }
 
@@ -965,6 +1027,7 @@ public struct TransactionEditorSheet: View {
             type: type,
             category: category,
             dayKey: dayKey,
+            minuteOfDay: minuteOfDay,
             createdAt: existing?.createdAt ?? Date(),
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
             source: existing?.source ?? .manual,
