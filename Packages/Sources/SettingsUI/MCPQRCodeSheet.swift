@@ -122,14 +122,14 @@ struct MCPQRCodeSheet: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         #elseif os(iOS)
-        UIPasteboard.general.string = text
+        UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
         #endif
     }
 }
 
 /// Shown when Tally opens via a `tally://mcp?...` pairing link or AirDrop.
 public struct MCPPairingConfirmationSheet: View {
-    public let payload: MCPPairingPayload
+    public let payload: MCPDeviceInvitation
 
     @Environment(AppSettings.self) private var settings
     @Environment(BudgetStore.self) private var store
@@ -139,7 +139,7 @@ public struct MCPPairingConfirmationSheet: View {
     @State private var isConnecting = false
     @State private var errorMessage: String?
 
-    public init(payload: MCPPairingPayload) {
+    public init(payload: MCPDeviceInvitation) {
         self.payload = payload
     }
 
@@ -162,9 +162,9 @@ public struct MCPPairingConfirmationSheet: View {
 
                     Text(L10n.text(
                         lang,
-                        en: "Syncs your budget with your private Cloudflare Worker so Claude, ChatGPT, Codex, and Muse work 24/7.",
-                        vi: "Đồng bộ ngân sách với Cloudflare Worker riêng để Claude, ChatGPT, Codex và Muse hoạt động 24/7.",
-                        zh: "将您的预算同步至私有 Cloudflare Worker，让 Claude、ChatGPT、Codex 和 Muse 24/7 全天候连接。"
+                        en: "This server can receive and change this ledger’s transactions, budgets, goals, and plans. Continue only if you recognize the server and received this one-time invitation from its owner.",
+                        vi: "Máy chủ có thể nhận và thay đổi giao dịch, ngân sách, mục tiêu và khoản trả góp của sổ này. Chỉ tiếp tục nếu bạn nhận ra máy chủ và lời mời đến từ chủ sở hữu.",
+                        zh: "此服务器可以接收和更改此账本的交易、预算、目标和分期计划。仅在识别该服务器且邀请来自其所有者时继续。"
                     ))
                     .font(.appSecondary)
                     .foregroundStyle(Color.textSecondary)
@@ -225,13 +225,7 @@ public struct MCPPairingConfirmationSheet: View {
         errorMessage = nil
         defer { isConnecting = false }
 
-        let result = await remoteMCP.connectAndSync(
-            url: payload.baseURL.absoluteString,
-            syncSecret: payload.syncSecret,
-            accessToken: payload.accessToken,
-            settings: settings,
-            store: store
-        )
+        let result = await remoteMCP.acceptDeviceInvitation(payload, settings: settings, store: store)
         switch result {
         case .success:
             dismiss()

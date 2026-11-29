@@ -1,32 +1,18 @@
-# Tally Cloud MCP Server (Cloudflare Worker)
+# Tally Cloud MCP Worker
 
-Always-on remote [Model Context Protocol](https://modelcontextprotocol.io) server for Tally, backed by a private SQLite Durable Object (`TallyVault`). Works 24/7 from Claude iOS/Web, ChatGPT, Muse, Claude Code, Codex, Claude Desktop, Antigravity, and Cursor—even when your Mac is asleep.
+Deploy one Worker per household. It stores synced ledger records in a private SQLite Durable Object in your Cloudflare account.
 
-## 1-Tap Setup (Recommended)
+## Set up your Worker
 
-Open **Tally on Mac → Settings → MCP & AI Assistants → 1-Tap Set Up Cloud MCP**.
+Install a current Node.js release and run `tools/deploy-mcp` from the repository root. The command deploys the Worker, installs `TALLY_SYNC_SECRET`, and writes owner credentials to a private temporary file. Enter them under **Tally → Settings → MCP & AI Assistants → Advanced → Manual Worker Credentials** and confirm the current ledger should sync to that URL. Delete the temporary file after setup. Local Mac development builds also offer in-app deployment.
 
-Or run from the terminal:
+For an existing deployment, update the Worker with `npm ci` and `npm run deploy` from `tools/mcp-server`. Rotate your `TALLY_SYNC_SECRET` if you shared an older setup link. Review and approve the saved connection in Tally after updating. Old URL-based connectors and legacy OAuth tokens must be reconnected.
 
-```bash
-tools/deploy-mcp
-```
+## Connect a client
 
-This installs dependencies, deploys the Worker, sets `TALLY_SYNC_SECRET` & `TALLY_MCP_TOKEN`, and opens Tally on Mac to save and sync your credentials across iPhone, iPad, and Mac via iCloud Keychain.
+- For OAuth clients, use the `/mcp` URL and generate a short-lived six-digit pairing code in Tally. OAuth access expires after 30 days.
+- Clients that work with request headers can use the `/mcp` URL and send the owner's access token as an Authorization bearer header. Cloud MCP hides salary data from assistants and defaults to read-only access.
+- Use **Create one-time device invitation** to pair another Tally installation. The invitation expires after five minutes, works once, and issues that device a credential for ledger sync for up to 90 days.
+- **Disconnect Cloud MCP** revokes server access before removing credentials. An owner disconnect revokes all assistant and paired device credentials. A paired device can revoke its own credential. The deployed Worker and its stored ledger remain in your Cloudflare account.
 
-## Manual Deploy
-
-```bash
-cd tools/mcp-server
-npm install
-npx wrangler login
-npx wrangler deploy
-openssl rand -hex 32 | npx wrangler secret put TALLY_SYNC_SECRET
-```
-
-## Endpoints
-
-- `POST /mcp` — Streamable HTTP MCP endpoint (`Authorization: Bearer <token>` or OAuth 2.1 access token)
-- `POST /u/<token>/mcp` — 1-URL quick connector for mobile/web/desktop apps that take a URL without custom headers
-- `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server`, `POST /oauth/register`, `GET|POST /oauth/authorize`, `POST /oauth/token` — OAuth 2.1 + PKCE S256 + Dynamic Client Registration
-- `GET /v1/health`, `POST /v1/sync`, `POST /v1/config`, `POST /v1/pairing-code` — Authenticated by `TALLY_SYNC_SECRET`
+Keep the Worker account restricted to household administrators. Leave request invocation logging disabled and keep owner credentials private. Use Cloudflare’s own controls to remove a deployment and its stored data when you retire it.

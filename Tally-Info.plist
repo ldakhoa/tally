@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>TallyCloudContainer</key>
-	<string>iCloud.com.ldakhoa.tally</string>
+	<string>$(TALLY_ICLOUD_CONTAINER)</string>
 	<key>CKSharingSupported</key>
 	<true/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>

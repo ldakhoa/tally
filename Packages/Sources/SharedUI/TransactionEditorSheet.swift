@@ -6,6 +6,7 @@ import TallyCore
 
 public struct TransactionEditorSheet: View {
     public let existing: TransactionRecord?
+    private let draft: ParsedTransactionDraft?
 
     @Environment(AppSettings.self) private var settings
     @Environment(BudgetStore.self) private var store
@@ -43,8 +44,9 @@ public struct TransactionEditorSheet: View {
 
     @FocusState private var focusedField: EditorField?
 
-    public init(existing: TransactionRecord? = nil) {
+    public init(existing: TransactionRecord? = nil, draft: ParsedTransactionDraft? = nil) {
         self.existing = existing
+        self.draft = draft
     }
 
     public var body: some View {
@@ -978,14 +980,27 @@ public struct TransactionEditorSheet: View {
             selectedMemberID = existing.memberID
             selectedMemberName = existing.memberName
         } else {
-            entryCurrencyCode = settings.currency.rawValue
-            keypad = AmountKeypadEngine(initialAmountMajor: nil, maxFractionDigits: settings.currency.fractionDigits)
+            entryCurrencyCode = draft?.currencyCode ?? settings.currency.rawValue
+            keypad = AmountKeypadEngine(
+                initialAmountMajor: draft?.amountMajor,
+                maxFractionDigits: CurrencyCode.fractionDigits(forCode: entryCurrencyCode)
+            )
             preservedForeign = nil
             selectedMemberID = settings.currentMember.id
             selectedMemberName = settings.currentMember.name
             let now = Date()
-            dayKey = store.selectedPeriod.defaultNewTransactionDayKey(referenceDate: now)
+            dayKey = draft?.dayKey ?? store.selectedPeriod.defaultNewTransactionDayKey(referenceDate: now)
             minuteOfDay = dayKey == DateKey.dayKey(from: now) ? DateKey.minuteOfDay(from: now) : nil
+            if let draft {
+                name = draft.name
+                type = draft.type
+                category = draft.category
+                note = draft.note
+                showNoteField = !note.isEmpty
+                if entryCurrencyCode != settings.currency.rawValue {
+                    Task { await fxService.refreshIfStale() }
+                }
+            }
         }
     }
 

@@ -70,7 +70,8 @@ public final class BudgetStore {
 
     @ObservationIgnored public var onLocalChanges: (([ChangedSyncRecord]) -> Void)?
     @ObservationIgnored private var mutationObservers: [UUID: () -> Void] = [:]
-    @ObservationIgnored private let context: ModelContext
+    @ObservationIgnored private var context: ModelContext
+    public private(set) var ledgerID: String
 
     @discardableResult
     public func addMutationObserver(_ handler: @escaping () -> Void) -> UUID {
@@ -129,9 +130,31 @@ public final class BudgetStore {
     }
 
     public init(context: ModelContext? = nil) {
-        self.context = context ?? AppStore.container.mainContext
+        let initialLedgerID = context == nil ? AppStore.activeLedgerID : AppStore.localLedgerID
+        ledgerID = initialLedgerID
+        if let context {
+            self.context = context
+        } else if let ledger = try? AppStore.ledgerContainer(for: initialLedgerID) {
+            self.context = ledger.mainContext
+        } else {
+            // Keep the selected scope isolated even if its persistent store cannot open.
+            let config = ModelConfiguration(schema: AppStore.schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+            self.context = try! ModelContainer(for: AppStore.schema, configurations: [config]).mainContext
+        }
         Self.current = self
         reload()
+    }
+
+    func selectLedger(_ id: String) throws {
+        let ledger = try AppStore.ledgerContainer(for: id)
+        if id != ledgerID || context !== ledger.mainContext {
+            context = ledger.mainContext
+            ledgerID = id
+            AppStore.activeLedgerID = id
+            lastReloadDayKey = ""
+            selectedMemberID = nil
+            reload()
+        }
     }
 
     @ObservationIgnored private var lastReloadDayKey: String = ""
@@ -142,10 +165,32 @@ public final class BudgetStore {
         let goalDescriptor = FetchDescriptor<SDSavingsGoal>(sortBy: [SortDescriptor(\.name)])
         let planDescriptor = FetchDescriptor<SDInstallmentPlan>(sortBy: [SortDescriptor(\.firstPaymentDayKey)])
 
-        let newTransactions = (try? context.fetch(txDescriptor).map(\.record)) ?? []
-        let newBudgets = (try? context.fetch(budgetDescriptor).map(\.record)) ?? []
-        let newGoals = (try? context.fetch(goalDescriptor).map(\.record)) ?? []
-        let newPlans = (try? context.fetch(planDescriptor).map(\.record)) ?? []
+        let newTransactions = ((try? context.fetch(txDescriptor)) ?? []).map { row in
+            let record = row.record
+            let filtered = record.privacyFiltered
+            if filtered != record { row.apply(filtered) }
+            return filtered
+        }
+        let newBudgets = ((try? context.fetch(budgetDescriptor)) ?? []).map { row in
+            let record = row.record
+            let filtered = record.privacyFiltered
+            if filtered != record { row.apply(filtered) }
+            return filtered
+        }
+        let newGoals = ((try? context.fetch(goalDescriptor)) ?? []).map { row in
+            let record = row.record
+            let filtered = record.privacyFiltered
+            if filtered != record { row.apply(filtered) }
+            return filtered
+        }
+        let newPlans = ((try? context.fetch(planDescriptor)) ?? []).map { row in
+            let record = row.record
+            let filtered = record.privacyFiltered
+            if filtered != record { row.apply(filtered) }
+            return filtered
+        }
+
+        if context.hasChanges { try? context.save() }
 
         // Only publish arrays that actually changed. Every assignment to an observed property
         // invalidates all analytics caches and re-renders every live tab (Charts included), so
@@ -826,8 +871,8 @@ public final class BudgetStore {
 
     /// Upserts ledger revisions (without saving) and returns them as sync changes.
     private func applyLedger(_ revisions: [TransactionRecord]) -> [ChangedSyncRecord] {
-        revisions.map { tx in
-            upsertTransaction(tx)
+        revisions.compactMap { tx in
+            guard upsertTransaction(tx) else { return nil }
             return ChangedSyncRecord(kind: .transaction, id: tx.id)
         }
     }
@@ -903,8 +948,10 @@ public final class BudgetStore {
     public func resetAllLocalData() {
         let now = Date()
         var changed: [ChangedSyncRecord] = []
-        for var tx in activeTransactions {
-            tx.isDeleted = true; upsertTransaction(tx.recordingUserWrite(at: now))
+        for var tx in transactions where !tx.isDeleted || tx.isConvertedPlanSource {
+            if tx.isConvertedPlanSource { tx.planID = nil }
+            tx.isDeleted = true
+            upsertTransaction(tx.recordingUserWrite(at: now))
             changed.append(ChangedSyncRecord(kind: .transaction, id: tx.id))
         }
         for var b in activeBudgets {
@@ -916,8 +963,12 @@ public final class BudgetStore {
             changed.append(ChangedSyncRecord(kind: .goal, id: g.id))
         }
         // Plans too, otherwise their payments would be re-materialized right away.
-        for var p in activePlans {
-            p.isDeleted = true; p.updatedAt = now; upsertPlan(p)
+        for var p in plans where !p.isDeleted || p.deletionRemovesPayments != true {
+            p.isDeleted = true
+            p.deletionRemovesPayments = true
+            p.deletedDayKey = DateKey.dayKey(from: now)
+            p.updatedAt = now
+            upsertPlan(p)
             changed.append(ChangedSyncRecord(kind: .plan, id: p.id))
         }
         try? context.save()
@@ -1000,7 +1051,7 @@ public final class BudgetStore {
         var touchedPayments: [String: [String: TransactionRecord]] = [:]
         for remote in incoming {
             let local = localByID[remote.id]
-            let merged = SyncMerge.mergeTransaction(local: local, remote: remote)
+            let merged = SyncMerge.mergeTransaction(local: local, remote: remote.privacyFiltered)
             guard merged != local else { continue }
             upsertTransaction(merged)
             changedRecords.append(ChangedSyncRecord(kind: .transaction, id: merged.id))
@@ -1044,7 +1095,7 @@ public final class BudgetStore {
         var changedRecords: [ChangedSyncRecord] = []
         for remote in incoming {
             let local = localByID[remote.id]
-            let merged = SyncMerge.mergeBudget(local: local, remote: remote)
+            let merged = SyncMerge.mergeBudget(local: local, remote: remote.privacyFiltered)
             guard merged != local else { continue }
             upsertBudget(merged)
             changedRecords.append(ChangedSyncRecord(kind: .budget, id: merged.id))
@@ -1063,7 +1114,7 @@ public final class BudgetStore {
         var changedRecords: [ChangedSyncRecord] = []
         for remote in incoming {
             let local = localByID[remote.id]
-            let merged = SyncMerge.mergeGoal(local: local, remote: remote)
+            let merged = SyncMerge.mergeGoal(local: local, remote: remote.privacyFiltered)
             guard merged != local else { continue }
             upsertGoal(merged)
             changedRecords.append(ChangedSyncRecord(kind: .goal, id: merged.id))
@@ -1089,7 +1140,7 @@ public final class BudgetStore {
         var changedPlans: [InstallmentPlanRecord] = []
         for remote in valid {
             let local = localByID[remote.id]
-            let merged = SyncMerge.mergePlan(local: local, remote: remote)
+            let merged = SyncMerge.mergePlan(local: local, remote: remote.privacyFiltered)
             guard merged != local else { continue }
             upsertPlan(merged)
             changedPlans.append(merged)
@@ -1134,6 +1185,7 @@ public final class BudgetStore {
         type: TransactionType,
         category: CategoryID,
         dayKey: String = DateKey.dayKey(from: Date()),
+        minuteOfDay: Int? = nil,
         note: String = "",
         source: TransactionSource,
         rawSourceText: String? = nil,
@@ -1151,6 +1203,7 @@ public final class BudgetStore {
             type: type,
             category: category,
             dayKey: dayKey,
+            minuteOfDay: minuteOfDay,
             createdAt: Date(),
             note: note,
             source: source,
@@ -1165,43 +1218,28 @@ public final class BudgetStore {
             exchangeRate: exchangeRate
         )
 
-        if let live = BudgetStore.current {
-            return live.saveAutoCapturedTransaction(record, notifyCloud: true).saved
-        } else {
-            let ctx = AppStore.container.mainContext
-            let existing = (try? ctx.fetch(FetchDescriptor<SDTransaction>()).map(\.record)) ?? []
-            if let match = TransactionDeduplicator.findDuplicate(for: record, in: existing) {
-                if match.existing.isDeleted { return match.existing }
-                let merged = TransactionDeduplicator.mergeMetadata(existing: match.existing, duplicate: record)
-                if merged != match.existing {
-                    let targetID = merged.id
-                    let predicate = #Predicate<SDTransaction> { $0.recordID == targetID }
-                    if let row = (try? ctx.fetch(FetchDescriptor(predicate: predicate)))?.first {
-                        row.apply(merged)
-                        try? ctx.save()
-                    }
-                }
-                return merged
-            }
-            ctx.insert(SDTransaction(from: record))
-            try? ctx.save()
-        }
-        return record
+        let store = BudgetStore.current ?? BudgetStore()
+        return store.saveAutoCapturedTransaction(record.withoutSourceText, notifyCloud: true).saved
     }
 
     // MARK: - SwiftData Upserts
 
-    private func upsertTransaction(_ record: TransactionRecord) {
+    @discardableResult
+    private func upsertTransaction(_ incoming: TransactionRecord) -> Bool {
+        let record = incoming.privacyFiltered
         let targetID = record.id
         let predicate = #Predicate<SDTransaction> { $0.recordID == targetID }
         if let existing = (try? context.fetch(FetchDescriptor(predicate: predicate)))?.first {
+            guard existing.record != record else { return false }
             existing.apply(record)
         } else {
             context.insert(SDTransaction(from: record))
         }
+        return true
     }
 
-    private func upsertBudget(_ record: BudgetLimitRecord) {
+    private func upsertBudget(_ incoming: BudgetLimitRecord) {
+        let record = incoming.privacyFiltered
         let targetID = record.id
         let predicate = #Predicate<SDBudgetLimit> { $0.recordID == targetID }
         if let existing = (try? context.fetch(FetchDescriptor(predicate: predicate)))?.first {
@@ -1211,7 +1249,8 @@ public final class BudgetStore {
         }
     }
 
-    private func upsertPlan(_ record: InstallmentPlanRecord) {
+    private func upsertPlan(_ incoming: InstallmentPlanRecord) {
+        let record = incoming.privacyFiltered
         let targetID = record.id
         let predicate = #Predicate<SDInstallmentPlan> { $0.recordID == targetID }
         if let existing = (try? context.fetch(FetchDescriptor(predicate: predicate)))?.first {
@@ -1221,7 +1260,8 @@ public final class BudgetStore {
         }
     }
 
-    private func upsertGoal(_ record: SavingsGoalRecord) {
+    private func upsertGoal(_ incoming: SavingsGoalRecord) {
+        let record = incoming.privacyFiltered
         let targetID = record.id
         let predicate = #Predicate<SDSavingsGoal> { $0.recordID == targetID }
         if let existing = (try? context.fetch(FetchDescriptor(predicate: predicate)))?.first {

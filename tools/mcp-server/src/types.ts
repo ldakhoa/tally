@@ -70,6 +70,7 @@ export interface PlanPaymentContent {
   type: TransactionType;
   category: CategoryID;
   dayKey: string;
+  minuteOfDay?: number | null;
   createdAt: string;
   note: string;
   source: TransactionSource;
@@ -102,6 +103,7 @@ export interface TransactionRecord {
   type: TransactionType;
   category: CategoryID;
   dayKey: string;
+  minuteOfDay?: number | null;
   createdAt: string;
   note: string;
   source: TransactionSource;

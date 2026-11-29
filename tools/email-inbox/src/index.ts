@@ -1,11 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
+import { boundedJSON } from "../../worker-http.ts";
+
+const ALERT_TTL = 7 * 86_400_000;
 
 export interface Env {
   INBOX: DurableObjectNamespace<EmailInbox>;
   /** Shared bearer secret set via `wrangler secret put INBOX_SECRET`. */
   INBOX_SECRET: string;
-  /** Optional default member label when forwarded via Cloudflare Email Routing. */
-  DEFAULT_MEMBER?: string;
+  /** Separate write-only credential for the forwarding script. */
+  INBOX_INGEST_SECRET?: string;
 }
 
 export interface BankAlertItem {
@@ -39,6 +42,12 @@ export class EmailInbox extends DurableObject<Env> {
           seen_at TEXT NOT NULL
         );
       `);
+      const columns = ctx.storage.sql.exec("PRAGMA table_info(alerts)").toArray();
+      if (!columns.some(column => column.name === "expires_at")) {
+        ctx.storage.sql.exec("ALTER TABLE alerts ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0");
+        ctx.storage.sql.exec("UPDATE alerts SET expires_at = ?", Date.now() + ALERT_TTL);
+      }
+      await this.schedulePurge();
     });
   }
 
@@ -53,13 +62,14 @@ export class EmailInbox extends DurableObject<Env> {
     }
 
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO alerts (id, subject, sender, body, member, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO alerts (id, subject, sender, body, member, received_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       item.id,
       item.subject.slice(0, 300),
       item.sender.slice(0, 200),
       item.body.slice(0, 8000),
       item.member.slice(0, 80),
-      item.receivedAt
+      item.receivedAt,
+      Date.now() + ALERT_TTL
     );
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO seen_ids (id, seen_at) VALUES (?, ?)",
@@ -73,13 +83,26 @@ export class EmailInbox extends DurableObject<Env> {
         SELECT id FROM seen_ids ORDER BY seen_at DESC LIMIT 2000
       )
     `);
+    this.ctx.storage.sql.exec("DELETE FROM alerts WHERE id IN (SELECT id FROM alerts ORDER BY expires_at DESC LIMIT -1 OFFSET 2000)");
+    await this.schedulePurge();
     return { accepted: true, duplicate: false };
+  }
+
+  private async schedulePurge(): Promise<void> {
+    const next = this.ctx.storage.sql.exec("SELECT MIN(expires_at) AS next FROM alerts").one().next;
+    if (typeof next === "number") await this.ctx.storage.setAlarm(next);
+  }
+
+  async alarm(): Promise<void> {
+    this.ctx.storage.sql.exec("DELETE FROM alerts WHERE expires_at <= ?", Date.now());
+    await this.schedulePurge();
   }
 
   async list(limit = 50): Promise<BankAlertItem[]> {
     const rows = this.ctx.storage.sql
       .exec(
-        "SELECT id, subject, sender, body, member, received_at FROM alerts ORDER BY received_at ASC LIMIT ?",
+        "SELECT id, subject, sender, body, member, received_at FROM alerts WHERE expires_at > ? ORDER BY received_at ASC LIMIT ?",
+        Date.now(),
         Math.min(Math.max(limit, 1), 100)
       )
       .toArray();
@@ -115,8 +138,8 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-async function isAuthorized(request: Request, env: Env): Promise<boolean> {
-  const expected = env.INBOX_SECRET?.trim() ?? "";
+async function isAuthorized(request: Request, secret: string | undefined): Promise<boolean> {
+  const expected = secret?.trim() ?? "";
   if (!expected) return false;
   const auth = request.headers.get("authorization") ?? "";
   if (!auth.toLowerCase().startsWith("bearer ")) return false;
@@ -127,23 +150,13 @@ async function isAuthorized(request: Request, env: Env): Promise<boolean> {
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
 }
 
-function extractPlainTextFromRawEmail(raw: string): string {
-  const splitIdx = raw.indexOf("\r\n\r\n");
-  const body = splitIdx >= 0 ? raw.slice(splitIdx + 4) : raw;
-  // Strip HTML tags and collapse whitespace so bank HTML emails become clean plain text.
-  return body
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/=\r?\n/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/\s+/g, " ")
-    .trim();
+function normalizedDate(input: string | undefined): string {
+  const date = new Date(input ?? "");
+  return Number.isFinite(date.getTime()) ? date.toISOString() : new Date().toISOString();
 }
 
 function getInboxStub(env: Env): DurableObjectStub<EmailInbox> {
@@ -152,30 +165,6 @@ function getInboxStub(env: Env): DurableObjectStub<EmailInbox> {
 }
 
 export default {
-  /**
-   * Cloudflare Email Routing handler: forward bank alert emails directly to
-   * e.g. `tally@yourdomain.com` (or `tally+wife@yourdomain.com` to tag member!).
-   */
-  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
-    const raw = await new Response(message.raw).text();
-    const subject = message.headers.get("subject") ?? "Bank Alert";
-    const messageId = message.headers.get("message-id") ?? crypto.randomUUID();
-    const toAddr = message.to.toLowerCase();
-    const plusMatch = toAddr.match(/\+([^@]+)@/);
-    const member = plusMatch ? plusMatch[1] : (env.DEFAULT_MEMBER ?? "");
-    const cleanBody = extractPlainTextFromRawEmail(raw);
-
-    const stub = getInboxStub(env);
-    await stub.enqueue({
-      id: messageId,
-      subject,
-      sender: message.from,
-      body: cleanBody,
-      member,
-      receivedAt: new Date().toISOString(),
-    });
-  },
-
   /**
    * HTTPS API for Google Apps Script (`POST /v1/ingest`) and Tally iOS (`GET /v1/inbox`, `POST /v1/ack`).
    */
@@ -186,26 +175,31 @@ export default {
       return json({ ok: true, service: "tally-email-inbox" });
     }
 
-    if (!(await isAuthorized(request, env))) {
+    const ingest = request.method === "POST" && url.pathname === "/v1/ingest";
+    const secret = ingest ? env.INBOX_INGEST_SECRET ?? env.INBOX_SECRET : env.INBOX_SECRET;
+    if (!(await isAuthorized(request, secret))) {
       return json({ error: "unauthorized" }, 401);
     }
 
     const stub = getInboxStub(env);
 
-    if (request.method === "POST" && url.pathname === "/v1/ingest") {
-      const payload = (await request.json().catch(() => null)) as (Partial<BankAlertItem> & { force?: boolean }) | null;
-      if (!payload || (!payload.body && !payload.subject)) {
+    if (ingest) {
+      const payload = await boundedJSON(request, 48_000) as (Partial<BankAlertItem> & { force?: boolean }) | null;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+          [payload.id, payload.subject, payload.sender, payload.body, payload.member, payload.receivedAt].some(
+            value => value !== undefined && typeof value !== "string"
+          ) || (!payload.body?.trim() && !payload.subject?.trim())) {
         return json({ error: "missing subject or body" }, 400);
       }
       const item: BankAlertItem = {
-        id: payload.id?.trim() || crypto.randomUUID(),
+        id: payload.id?.trim().slice(0, 200) || crypto.randomUUID(),
         subject: payload.subject?.trim() || "Bank Alert",
         sender: payload.sender?.trim() || "",
         body: payload.body?.trim() || payload.subject?.trim() || "",
         member: payload.member?.trim() || "",
-        receivedAt: payload.receivedAt || new Date().toISOString(),
+        receivedAt: normalizedDate(payload.receivedAt),
       };
-      const result = await stub.enqueue(item, payload.force === true);
+      const result = await stub.enqueue(item);
       return json({ ok: true, id: item.id, ...result });
     }
 
@@ -215,8 +209,9 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/v1/ack") {
-      const payload = (await request.json().catch(() => null)) as { ids?: string[] } | null;
-      const ids = Array.isArray(payload?.ids) ? payload.ids : [];
+      const payload = await boundedJSON(request, 24_000) as { ids?: string[] } | null;
+      if (!Array.isArray(payload?.ids) || payload.ids.length > 100) return json({ error: "invalid ids" }, 400);
+      const ids = payload.ids;
       const removed = await stub.ack(ids);
       return json({ ok: true, removed });
     }

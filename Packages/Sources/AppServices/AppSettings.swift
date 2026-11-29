@@ -1,5 +1,6 @@
 import BudgetKit
 import ClaudeKit
+import Persistence
 import DesignSystem
 import Foundation
 import MCPKit
@@ -100,6 +101,10 @@ public final class AppSettings {
         didSet { defaults.set(aiProvider.rawValue, forKey: Keys.aiProvider) }
     }
 
+    public var allowsAnthropicDataSharing: Bool {
+        didSet { defaults.set(allowsAnthropicDataSharing, forKey: Keys.allowsAnthropicDataSharing) }
+    }
+
     public var modelID: String {
         didSet {
             defaults.set(modelID, forKey: Keys.modelID)
@@ -164,6 +169,24 @@ public final class AppSettings {
         }
     }
 
+    var cloudLedgerAccount: String? {
+        get { defaults.string(forKey: Keys.cloudLedgerAccount) }
+        set { defaults.set(newValue, forKey: Keys.cloudLedgerAccount) }
+    }
+
+    var originalLedgerScope: String? {
+        get { defaults.string(forKey: Keys.originalLedgerScope) }
+        set { defaults.set(newValue, forKey: Keys.originalLedgerScope) }
+    }
+
+    func selectLedgerCurrency(from previousID: String, to nextID: String) {
+        guard previousID != nextID else { return }
+        defaults.set(currency.rawValue, forKey: "tally.ledger.currency.\(previousID)")
+        defaults.set(householdCurrencyUpdatedAt, forKey: "tally.ledger.currencyUpdatedAt.\(previousID)")
+        currency = defaults.string(forKey: "tally.ledger.currency.\(nextID)").flatMap(CurrencyCode.init(rawValue:)) ?? .sgd
+        householdCurrencyUpdatedAt = defaults.object(forKey: "tally.ledger.currencyUpdatedAt.\(nextID)") as? Date
+    }
+
     public var emailInboxURL: String {
         didSet { defaults.set(emailInboxURL, forKey: Keys.emailInboxURL) }
     }
@@ -206,9 +229,18 @@ public final class AppSettings {
         !cloudMCPURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (testHasCloudMCPCredentialsOverride ?? hasCloudMCPCredentials)
     }
 
+    var canSyncCloudMCP: Bool {
+        isCloudMCPConfigured && (testHasCloudMCPCredentialsOverride != nil ||
+            (defaults.string(forKey: Keys.cloudMCPApprovedLedger) == AppStore.activeLedgerID &&
+             defaults.string(forKey: Keys.cloudMCPApprovedURL) == cloudMCPURL))
+    }
+
+    public var cloudMCPNeedsApproval: Bool { isCloudMCPConfigured && !canSyncCloudMCP }
+
     public private(set) var hasEmailInboxSecret = false
     public var isEmailInboxConfigured: Bool {
-        !emailInboxURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasEmailInboxSecret
+        !emailInboxURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasEmailInboxSecret &&
+            defaults.string(forKey: Keys.emailInboxApprovedLedger) == AppStore.activeLedgerID
     }
 
     public private(set) var shortcutICloudLinks: [String: String]
@@ -227,8 +259,8 @@ public final class AppSettings {
     public var isAIReady: Bool {
         switch aiProvider {
         case .appleIntelligence: return isAppleIntelligenceAvailable
-        case .claude: return hasAPIKey
-        case .auto: return isAppleIntelligenceAvailable || hasAPIKey
+        case .claude: return allowsAnthropicDataSharing && hasAPIKey
+        case .auto: return isAppleIntelligenceAvailable || (allowsAnthropicDataSharing && hasAPIKey)
         }
     }
 
@@ -237,15 +269,15 @@ public final class AppSettings {
         case .appleIntelligence:
             return isAppleIntelligenceAvailable ? .appleIntelligence : nil
         case .claude:
-            return hasAPIKey ? .claude : nil
+            return allowsAnthropicDataSharing && hasAPIKey ? .claude : nil
         case .auto:
             switch purpose {
             case .parsing, .siri:
                 if isAppleIntelligenceAvailable { return .appleIntelligence }
-                if hasAPIKey { return .claude }
+                if allowsAnthropicDataSharing && hasAPIKey { return .claude }
                 return nil
             case .assistantChat:
-                if hasAPIKey { return .claude }
+                if allowsAnthropicDataSharing && hasAPIKey { return .claude }
                 if isAppleIntelligenceAvailable { return .appleIntelligence }
                 return nil
             }
@@ -294,7 +326,7 @@ public final class AppSettings {
         let storedModel = defaults.string(forKey: Keys.modelID) ?? ClaudeModel.default.id
         let storedAutoAI = defaults.object(forKey: Keys.autoParseWithAI) as? Bool ?? true
         let storedFlagReview = defaults.object(forKey: Keys.flagAutoCaptured) as? Bool ?? true
-        let storedSync = defaults.object(forKey: Keys.syncsWithICloud) as? Bool ?? true
+        let storedSync = defaults.bool(forKey: Keys.syncsWithICloud)
         let storedSounds = defaults.object(forKey: Keys.soundEffectsEnabled) as? Bool ?? true
         let storedMemberID = defaults.string(forKey: Keys.myMemberID) ?? UUID().uuidString
         let storedName = defaults.string(forKey: Keys.myDisplayName) ?? ""
@@ -317,6 +349,7 @@ public final class AppSettings {
         self.theme = storedTheme
         self.appearance = storedAppearance
         self.aiProvider = storedProvider
+        self.allowsAnthropicDataSharing = defaults.bool(forKey: Keys.allowsAnthropicDataSharing)
         self.modelID = storedModel
         self.autoParseWithAI = storedAutoAI
         self.flagAutoCapturedForReview = storedFlagReview
@@ -399,6 +432,11 @@ public final class AppSettings {
     }
 
     public func makeClaudeClient() -> (any AIClient)? {
+        guard allowsAnthropicDataSharing else { return nil }
+        return claudeClientForConnectionCheck()
+    }
+
+    private func claudeClientForConnectionCheck() -> (any AIClient)? {
         guard let creds = KeychainStore.readAPIKeyForRequest() else { return nil }
         return ClaudeClient(
             apiKey: creds.key,
@@ -411,20 +449,24 @@ public final class AppSettings {
         guard let backend = resolvedBackend(for: purpose) else { return nil }
         switch backend {
         case .appleIntelligence:
-            #if canImport(FoundationModels)
-            if #available(iOS 26.0, macOS 26.0, *) {
-                return AppleFoundationModelsClient()
-            }
-            #endif
-            return nil
+            return makeOnDeviceParsingClient()
         case .claude:
             return makeClaudeClient()
         }
     }
 
+    public func makeOnDeviceParsingClient() -> (any AIClient)? {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, macOS 26.0, *), isAppleIntelligenceAvailable {
+            return AppleFoundationModelsClient()
+        }
+        #endif
+        return nil
+    }
+
     public func checkConnection() {
         checkTask?.cancel()
-        guard let client = makeClaudeClient() else {
+        guard let client = claudeClientForConnectionCheck() else {
             connectionStatus = .failed(ClaudeError.missingAPIKey.localizedMessage(in: language))
             return
         }
@@ -455,18 +497,22 @@ public final class AppSettings {
 
     @discardableResult
     public func saveEmailInbox(url: String, secret: String) -> Bool {
-        emailInboxURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalized = try? EmailInboxClient.normalizeURL(url).absoluteString else { return false }
         let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSecret.isEmpty {
-            let ok = KeychainStore.saveEmailInboxSecret(trimmedSecret)
-            refreshKeychain()
-            return ok
+            guard KeychainStore.saveEmailInboxSecret(trimmedSecret) else { return false }
+        } else {
+            guard (try? EmailInboxClient.normalizeURL(emailInboxURL).absoluteString) == normalized,
+                  KeychainStore.hasEmailInboxSecret() else { return false }
         }
+        defaults.set(AppStore.activeLedgerID, forKey: Keys.emailInboxApprovedLedger)
+        emailInboxURL = normalized
         refreshKeychain()
         return hasEmailInboxSecret
     }
 
     public func disconnectEmailInbox() {
+        defaults.removeObject(forKey: Keys.emailInboxApprovedLedger)
         emailInboxURL = ""
         KeychainStore.deleteEmailInboxSecret()
         refreshKeychain()
@@ -474,24 +520,31 @@ public final class AppSettings {
 
     @discardableResult
     public func saveCloudMCP(url: String, syncSecret: String, accessToken: String, enable: Bool = true) -> Bool {
-        let normalized = MCPSetupLink.normalizeWorkerURL(url)?.absoluteString
-            ?? url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalized = MCPSetupLink.normalizeWorkerURL(url)?.absoluteString else { return false }
         let trimmedSync = syncSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty, !trimmedSync.isEmpty, !trimmedToken.isEmpty else { return false }
+        guard !trimmedSync.isEmpty, trimmedSync.hasPrefix("tld_") || !trimmedToken.isEmpty else { return false }
+        guard KeychainStore.saveCloudMCPCredentials(
+            KeychainStore.CloudMCPCredentials(url: normalized, syncSecret: trimmedSync, accessToken: trimmedToken)
+        ) else { return false }
+        defaults.set(AppStore.activeLedgerID, forKey: Keys.cloudMCPApprovedLedger)
+        defaults.set(normalized, forKey: Keys.cloudMCPApprovedURL)
         cloudMCPURL = normalized
         cloudMCPEnabled = enable
-        let ok = KeychainStore.saveCloudMCPCredentials(
-            KeychainStore.CloudMCPCredentials(url: normalized, syncSecret: trimmedSync, accessToken: trimmedToken)
-        )
         refreshKeychain()
-        return ok
+        return true
     }
 
     public func disconnectCloudMCP() {
+        defaults.removeObject(forKey: Keys.cloudMCPApprovedLedger)
+        defaults.removeObject(forKey: Keys.cloudMCPApprovedURL)
         cloudMCPURL = ""
         cloudMCPEnabled = false
-        KeychainStore.deleteCloudMCPCredentials()
+        if KeychainStore.readCloudMCPCredentials()?.isPairedDevice == true {
+            KeychainStore.deleteCloudMCPLocalCredentials()
+        } else {
+            KeychainStore.deleteCloudMCPCredentials()
+        }
         refreshKeychain()
     }
 
@@ -617,22 +670,28 @@ public final class AppSettings {
         static let theme = "tally.theme"
         static let appearance = "tally.appearance"
         static let aiProvider = "tally.ai.provider"
+        static let allowsAnthropicDataSharing = "tally.ai.anthropicDataSharingApproved"
         static let modelID = "tally.claude.model"
         static let workspaceID = "tally.claude.workspace"
         static let autoParseWithAI = "tally.ai.autoParse"
         static let flagAutoCaptured = "tally.capture.flagReview"
-        static let syncsWithICloud = "tally.icloud.enabled"
+        static let syncsWithICloud = "tally.icloud.scopedSyncEnabled"
+        static let cloudLedgerAccount = "tally.icloud.ledgerAccount"
+        static let originalLedgerScope = "tally.icloud.originalLedgerScope"
         static let soundEffectsEnabled = "tally.soundEffects"
         static let myMemberID = "tally.member.id"
         static let myDisplayName = "tally.member.name"
         static let partnerDisplayName = "tally.partner.name"
         static let cloudZoneRole = "tally.icloud.zoneRole"
         static let emailInboxURL = "tally.emailInbox.url"
+        static let emailInboxApprovedLedger = "tally.emailInbox.approvedLedger"
         static let mcpServerEnabled = "tally.mcp.enabled"
         static let mcpAllowsChanges = "tally.mcp.allowsChanges"
         static let mcpPort = "tally.mcp.port"
         static let cloudMCPEnabled = "tally.mcp.cloudEnabled"
         static let cloudMCPURL = "tally.mcp.cloudURL"
+        static let cloudMCPApprovedLedger = "tally.mcp.approvedLedger"
+        static let cloudMCPApprovedURL = "tally.mcp.approvedURL"
         static let mcpRepoPath = "tally.mcp.repoPath"
         static let shortcutICloudLinks = "tally.shortcuts.icloudLinks"
         static let completedShortcutGuides = "tally.shortcuts.completedGuides"

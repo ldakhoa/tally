@@ -494,7 +494,6 @@ test("OAuth 2.1 + PKCE S256 + DCR + HTML escaping + pairing attempt lockout", as
     clearPairingCode: () => {
       pairingCode = null;
     },
-    getMCPToken: () => "master-mcp-token",
     saveAuthCode: ({ code, clientId, redirectUri, codeChallenge, expiresAt }) => {
       codes.set(code, { clientId, redirectUri, codeChallenge, expiresAt, consumed: false });
     },

@@ -1,59 +1,51 @@
-/**
- * Tally Gmail Auto-Forwarder (Zero Custom Domain, Free on Google Apps Script)
- *
- * Strictly matches real bank transaction alerts & e-receipts while excluding
- * Gmail Promotions/Social and marketing blasts.
- */
-
-const WORKER_URL = "https://tally-email-inbox.<your-subdomain>.workers.dev/v1/ingest";
-const INBOX_SECRET = "PASTE_YOUR_INBOX_SECRET_HERE";
-const MEMBER_NAME = "Khoa"; // Change to your wife's name on her Gmail!
-const PROCESSED_LABEL = "TallySynced";
-
-// Only real Singapore + Vietnam bank alerts & e-receipts (excludes Promotions, Social, newsletters & promos)
-const GMAIL_QUERY = [
-  "-label:" + PROCESSED_LABEL,
-  "-category:promotions",
-  "-category:social",
-  "newer_than:7d",
-  '-subject:(promo OR promotion OR voucher OR cashback OR "up to" OR offer OR newsletter OR statement OR "ưu đãi" OR "khuyến mãi" OR "giảm giá" OR "cơ hội" OR "mời bạn" OR OTP)',
-  "(",
-  'subject:("Transaction Alert" OR "Card Transaction" OR "PayNow" OR "PayLah" OR "Funds Transfer" OR "Your Grab E-Receipt" OR "Payment Confirmation" OR "Biến động số dư" OR "Thông báo giao dịch")',
-  'OR (from:(dbs.com OR dbs.com.sg OR posb.com.sg OR ocbc.com OR uobgroup.com OR uob.com.sg OR trustbank.sg OR citi.com OR sc.com OR hsbc OR maribank OR gxsbank OR youtrip OR vietcombank OR techcombank OR mbbank OR tpbank) ("SGD" OR "VND" OR "USD" OR "HKD" OR "JPY" OR "CNY" OR "MYR" OR "THB" OR "EUR" OR "GBP" OR "S$" OR "spent" OR "transferred" OR "debited" OR "credited" OR "payment"))',
-  ")"
-].join(" ");
-
+/** Forwards individual Gmail messages marked TallyForward by a user-owned filter. */
 function syncBankAlertsToTally() {
-  const label = GmailApp.getUserLabelByName(PROCESSED_LABEL) || GmailApp.createLabel(PROCESSED_LABEL);
-  const threads = GmailApp.search(GMAIL_QUERY, 0, 25);
+  const properties = PropertiesService.getScriptProperties();
+  const workerURL = properties.getProperty("TALLY_WORKER_URL") || "";
+  const ingestSecret = properties.getProperty("TALLY_INGEST_SECRET") || "";
+  const member = properties.getProperty("TALLY_MEMBER_NAME") || "";
+  if (!/^https:\/\/[a-z0-9.-]+\/v1\/ingest$/i.test(workerURL) || !ingestSecret) {
+    throw new Error("Configure the HTTPS Worker URL and the ingestion secret in Script Properties.");
+  }
 
-  for (const thread of threads) {
-    let allOk = true;
-    for (const message of thread.getMessages()) {
-      const payload = {
+  const labelName = "TallySynced";
+  const labels = Gmail.Users.Labels.list("me").labels || [];
+  const label = labels.find(item => item.name === labelName)
+    || Gmail.Users.Labels.create({ name: labelName }, "me");
+  const query = "label:TallyForward -label:TallySynced newer_than:7d";
+  const messages = Gmail.Users.Messages.list("me", { q: query, maxResults: 25 }).messages || [];
+
+  for (const item of messages) {
+    const message = GmailApp.getMessageById(item.id);
+    const subject = message.getSubject() || "";
+    const body = (message.getPlainBody() || "").slice(0, 4000);
+    // Never forward login and verification messages, even if a Gmail filter selected them.
+    if (/\botp\b|one[- ]time (?:passcode|password|code)|verification code|security code|mã xác thực/i.test(subject + "\n" + body)) {
+      Gmail.Users.Messages.modify({ addLabelIds: [label.id] }, "me", item.id);
+      continue;
+    }
+
+    const res = UrlFetchApp.fetch(workerURL, {
+      method: "post",
+      contentType: "application/json",
+      headers: { Authorization: "Bearer " + ingestSecret },
+      payload: JSON.stringify({
         id: "gmail-" + message.getId(),
-        subject: message.getSubject() || "",
+        subject,
         sender: message.getFrom() || "",
-        body: (message.getPlainBody() || "").slice(0, 4000),
-        member: MEMBER_NAME,
+        body,
+        member,
         receivedAt: message.getDate().toISOString(),
-      };
+      }),
+      followRedirects: false,
+      muteHttpExceptions: true,
+    });
 
-      const res = UrlFetchApp.fetch(WORKER_URL, {
-        method: "post",
-        contentType: "application/json",
-        headers: { Authorization: "Bearer " + INBOX_SECRET },
-        payload: JSON.stringify(payload),
-        muteHttpExceptions: true,
-      });
-
-      if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) {
-        allOk = false;
-        console.error("Failed to ingest", payload.id, res.getResponseCode(), res.getContentText());
-      }
+    const status = res.getResponseCode();
+    if (status < 200 || status >= 300) {
+      console.error("Tally inbox rejected a message with HTTP " + status);
+      continue;
     }
-    if (allOk) {
-      thread.addLabel(label);
-    }
+    Gmail.Users.Messages.modify({ addLabelIds: [label.id] }, "me", item.id);
   }
 }

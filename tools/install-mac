@@ -34,7 +34,7 @@ echo "== Release build for macOS"
 log="$(mktemp -t install-tally-mac-build)"
 if ! xcodebuild -project Tally.xcodeproj -scheme Tally -configuration Release \
     -destination 'platform=macOS' -derivedDataPath build -allowProvisioningUpdates \
-    build >"$log" 2>&1 </dev/null; then
+    TALLY_APS_ENVIRONMENT=development ENABLE_APP_SANDBOX=NO build >"$log" 2>&1 </dev/null; then
     grep -E "error:" "$log" | sort -u | head -20
     echo "Build failed; nothing installed. Full log: $log" >&2
     exit 1

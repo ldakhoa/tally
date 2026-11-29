@@ -3,7 +3,7 @@
   "name": "tally-email-inbox",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "observability": { "enabled": true },
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "durable_objects": {
     "bindings": [{ "name": "INBOX", "class_name": "EmailInbox" }]
   },

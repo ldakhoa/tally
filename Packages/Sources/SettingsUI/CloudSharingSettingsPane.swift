@@ -74,6 +74,8 @@ struct CloudSharingSettingsPane: View {
                 .disabled(!settings.syncsWithICloud || cloudSync.isSyncing)
             } header: {
                 formSectionHeader("iCloud")
+            } footer: {
+                formSectionFooter(L10n.text(lang, en: "Turn on sync to send this ledger to your iCloud account. Private and shared ledgers are stored separately.", vi: "Bật đồng bộ để gửi sổ này lên iCloud. Sổ riêng và sổ chung được lưu riêng biệt.", zh: "开启同步会将此账本发送至您的 iCloud 帐户。私有账本与共享账本分别存储。"))
             }
 
             // Household Sharing (Husband <-> Wife)

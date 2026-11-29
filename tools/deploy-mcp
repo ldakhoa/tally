@@ -1,10 +1,9 @@
 #!/bin/bash
-# Deploys Tally's always-on Cloud MCP server (`tools/mcp-server`) to Cloudflare Workers,
-# generates random sync & MCP access secrets, and opens Tally on Mac to save and sync them.
+# Deploys Tally’s Cloud MCP Worker and saves owner credentials in a private temporary file.
 #
-#   tools/deploy-mcp            deploy and open Tally with the pairing link
-#   tools/deploy-mcp --no-open  deploy only (prints summary)
-#   tools/deploy-mcp --json     deploy and print {"url","syncSecret","accessToken"} JSON
+#   tools/deploy-mcp            deploy and print the path to the owner credentials
+#   tools/deploy-mcp --no-open  same as the default
+#   tools/deploy-mcp --json     emit credentials for the local Mac app to read from a pipe
 set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -13,15 +12,12 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 worker_dir="$root/tools/mcp-server"
 
 json_mode=0
-open_app=1
 for arg in "$@"; do
     case "$arg" in
     --json)
         json_mode=1
-        open_app=0
         ;;
     --no-open)
-        open_app=0
         ;;
     -h | --help)
         sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
@@ -49,7 +45,6 @@ require_cmd() {
     fi
 }
 
-require_cmd node
 require_cmd npm
 require_cmd openssl
 require_cmd curl
@@ -98,13 +93,14 @@ log "== Saving TALLY_SYNC_SECRET in Cloudflare..."
 printf '%s' "$sync_secret" | "$wrangler" secret put TALLY_SYNC_SECRET >/dev/null 2>&1
 
 log "== Configuring initial MCP access token on Worker..."
-config_payload="$(node -e 'process.stdout.write(JSON.stringify({mcpToken: process.argv[1], mcpEnabled: true}))' "$access_token")"
 status=0
 for attempt in $(seq 1 10); do
-    status="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$worker_url/v1/config" \
-        -H "Authorization: Bearer $sync_secret" \
-        -H "Content-Type: application/json" \
-        --data "$config_payload" || echo "000")"
+    status="$(
+        printf 'header = "Authorization: Bearer %s"\n' "$sync_secret" |
+            curl -sS -o /dev/null -w '%{http_code}' -X POST "$worker_url/v1/config" --config - \
+                -H 'Content-Type: application/json' \
+                --data-binary @<(printf '{"mcpToken":"%s","mcpEnabled":false}' "$access_token") || echo "000"
+    )"
     if [ "$status" = "200" ]; then
         break
     fi
@@ -116,26 +112,15 @@ if [ "$status" != "200" ]; then
     exit 1
 fi
 
+emit_credentials() {
+    printf '{"url":"%s","syncSecret":"%s","accessToken":"%s"}\n' "$worker_url" "$sync_secret" "$access_token"
+}
+
 if [ "$json_mode" = 1 ]; then
-    node -e 'console.log(JSON.stringify({url: process.argv[1], syncSecret: process.argv[2], accessToken: process.argv[3]}))' \
-        "$worker_url" "$sync_secret" "$access_token"
-    exit 0
-fi
-
-deep_link="$(node -e '
-const u = new URL("tally://mcp");
-u.searchParams.set("url", process.argv[1]);
-u.searchParams.set("sync", process.argv[2]);
-u.searchParams.set("token", process.argv[3]);
-process.stdout.write(u.toString());
-' "$worker_url" "$sync_secret" "$access_token")"
-
-echo "== Ready!"
-echo "Worker URL: $worker_url"
-
-if [ "$open_app" = 1 ]; then
-    echo "== Opening Tally to finish pairing..."
-    open "$deep_link" || true
+    emit_credentials
 else
-    echo "Pairing link: $deep_link"
+    credentials_file="$(mktemp -t tally-mcp-owner)"
+    emit_credentials > "$credentials_file"
+    printf 'Owner credentials saved to %s\n' "$credentials_file"
+    echo 'Enter them in Tally → MCP & AI Assistants → Advanced, then delete the file.'
 fi

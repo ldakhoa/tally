@@ -6,3 +6,16 @@ Packages/.swiftpm/
 *.xcscmblueprint
 .wrangler/
 node_modules/
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.xcarchive/
+*.ipa

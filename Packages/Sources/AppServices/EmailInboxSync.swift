@@ -34,17 +34,17 @@ public final class EmailInboxSync {
         }
     }
 
-    public func testConnection(url: String, secret: String, language: AppLanguage) async -> Result<Int, Error> {
+    public func testConnection(url: String, secret: String, settings: AppSettings) async -> Result<Int, Error> {
         do {
             let normalized = try EmailInboxClient.normalizeURL(url)
-            let token = secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? (KeychainStore.readEmailInboxSecret() ?? "")
-                : secret
+            let savedURL = try? EmailInboxClient.normalizeURL(settings.emailInboxURL)
+            let entered = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = entered.isEmpty && savedURL == normalized ? KeychainStore.readEmailInboxSecret() ?? "" : entered
             let client = EmailInboxClient(baseURL: normalized, secret: token)
             let items = try await client.fetchInbox()
             return .success(items.count)
         } catch let err as EmailInboxError {
-            return .failure(NSError(domain: "TallyEmailInbox", code: 1, userInfo: [NSLocalizedDescriptionKey: err.localizedMessage(in: language)]))
+            return .failure(NSError(domain: "TallyEmailInbox", code: 1, userInfo: [NSLocalizedDescriptionKey: err.localizedMessage(in: settings.language)]))
         } catch {
             return .failure(error)
         }
@@ -63,7 +63,8 @@ public final class EmailInboxSync {
         defer { isSyncing = false }
 
         let inboxClient = EmailInboxClient(baseURL: baseURL, secret: secret)
-        let aiClient = settings.autoParseWithAI ? settings.makeAIClient() : nil
+        let aiClient = settings.autoParseWithAI ? settings.makeOnDeviceParsingClient() : nil
+        let ledgerID = store.ledgerID
         let targetCurrency = settings.currency
         let language = settings.language
 
@@ -72,6 +73,7 @@ public final class EmailInboxSync {
             var didRefreshRates = false
             for _ in 0..<10 {
                 let alerts = try await inboxClient.fetchInbox()
+                guard store.ledgerID == ledgerID, settings.isEmailInboxConfigured else { return }
                 guard !alerts.isEmpty else { break }
                 if !didRefreshRates {
                     didRefreshRates = true
@@ -116,6 +118,7 @@ public final class EmailInboxSync {
                         return results
                     }
 
+                    guard store.ledgerID == ledgerID, settings.isEmailInboxConfigured else { return }
                     for (alert, emailDate, parsed) in parsedChunk {
                         let recordID = "email-\(alert.id)"
                         if let parsed {
@@ -133,10 +136,14 @@ public final class EmailInboxSync {
                                 type: parsed.type,
                                 category: parsed.category,
                                 dayKey: parsed.dayKey,
+                                minuteOfDay: TransactionTimeResolver.minuteOfDay(
+                                    text: alert.combinedText,
+                                    dayKey: parsed.dayKey,
+                                    reference: emailDate
+                                ),
                                 createdAt: emailDate,
                                 note: resolved.note,
                                 source: .bankEmail,
-                                rawSourceText: alert.combinedText,
                                 memberID: memberID,
                                 memberName: memberName,
                                 needsReview: settings.flagAutoCapturedForReview || resolved.usedFallbackUnavailableRate,

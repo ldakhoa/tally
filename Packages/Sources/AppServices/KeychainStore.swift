@@ -182,6 +182,7 @@ public enum KeychainStore {
         public var url: String
         public var syncSecret: String
         public var accessToken: String
+        public var isPairedDevice: Bool { syncSecret.hasPrefix("tld_") }
 
         public init(url: String, syncSecret: String, accessToken: String) {
             self.url = url
@@ -198,7 +199,7 @@ public enum KeychainStore {
     }
 
     public static func readCloudMCPCredentials() -> CloudMCPCredentials? {
-        for kind in APIKeyKeychain.kinds() {
+        for kind in [APIKeyKeychain.Kind.local, .shared] {
             var q = APIKeyKeychain.query(kind, service: cloudMCPService, account: cloudMCPAccount)
             q[kSecReturnData as String] = true
             q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -208,7 +209,7 @@ public enum KeychainStore {
                   let decoded = try? JSONDecoder().decode(CloudMCPCredentials.self, from: data),
                   !decoded.url.isEmpty,
                   !decoded.syncSecret.isEmpty,
-                  !decoded.accessToken.isEmpty
+                  decoded.isPairedDevice || !decoded.accessToken.isEmpty
             else { continue }
             return decoded
         }
@@ -218,21 +219,27 @@ public enum KeychainStore {
     @discardableResult
     public static func saveCloudMCPCredentials(_ credentials: CloudMCPCredentials) -> Bool {
         guard let encoded = try? JSONEncoder().encode(credentials) else { return false }
-        deleteCloudMCPCredentials()
-        for kind in APIKeyKeychain.kinds() {
+        let kinds: [APIKeyKeychain.Kind] = credentials.isPairedDevice ? [.local] : APIKeyKeychain.kinds()
+        for kind in kinds {
             var q = APIKeyKeychain.query(kind, service: cloudMCPService, account: cloudMCPAccount)
-            q[kSecValueData as String] = encoded
-            q[kSecAttrGeneric as String] = Data(credentials.url.utf8)
-            for (k, v) in APIKeyKeychain.addAttributes(kind) { q[k] = v }
-            let status = SecItemAdd(q as CFDictionary, nil)
-            if status == errSecSuccess { return true }
+            let updates: [String: Any] = [kSecValueData as String: encoded, kSecAttrGeneric as String: Data(credentials.url.utf8)]
+            var status = SecItemUpdate(q as CFDictionary, updates as CFDictionary)
+            if status == errSecItemNotFound {
+                for (key, value) in updates { q[key] = value }
+                for (key, value) in APIKeyKeychain.addAttributes(kind) { q[key] = value }
+                status = SecItemAdd(q as CFDictionary, nil)
+            }
+            if status == errSecSuccess {
+                if kind == .shared { deleteCloudMCPLocalCredentials() }
+                return true
+            }
             guard kind == .shared, APIKeyKeychain.isUnavailable(status) else { return false }
         }
         return false
     }
 
     public static func regenerateCloudMCPAccessToken() -> CloudMCPCredentials? {
-        guard var current = readCloudMCPCredentials() else { return nil }
+        guard var current = readCloudMCPCredentials(), !current.isPairedDevice else { return nil }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
         current.accessToken = bytes.map { String(format: "%02x", $0) }.joined()
@@ -243,5 +250,10 @@ public enum KeychainStore {
         for kind in APIKeyKeychain.kinds() {
             SecItemDelete(APIKeyKeychain.query(kind, service: cloudMCPService, account: cloudMCPAccount) as CFDictionary)
         }
+    }
+
+    static func deleteCloudMCPLocalCredentials() {
+        let query = APIKeyKeychain.query(.local, service: cloudMCPService, account: cloudMCPAccount)
+        SecItemDelete(query as CFDictionary)
     }
 }

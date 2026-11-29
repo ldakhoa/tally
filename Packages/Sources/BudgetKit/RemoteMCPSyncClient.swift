@@ -31,7 +31,7 @@ public struct RemoteMCPSyncPayload: Codable, Equatable, Sendable {
     public var salaryHidden: Bool
     public var allowsChanges: Bool
     public var mcpEnabled: Bool
-    public var mcpToken: String
+    public var mcpToken: String?
     public var exchangeRates: RemoteMCPExchangeRatesPayload?
     public var transactions: [TransactionRecord]
     public var budgets: [BudgetLimitRecord]
@@ -49,7 +49,7 @@ public struct RemoteMCPSyncPayload: Codable, Equatable, Sendable {
         salaryHidden: Bool,
         allowsChanges: Bool,
         mcpEnabled: Bool,
-        mcpToken: String,
+        mcpToken: String?,
         exchangeRates: RemoteMCPExchangeRatesPayload? = nil,
         transactions: [TransactionRecord],
         budgets: [BudgetLimitRecord],
@@ -152,19 +152,22 @@ public struct RemoteMCPHealthResult: Codable, Equatable, Sendable {
     public var mcpEnabled: Bool
     public var allowsChanges: Bool
     public var stats: RemoteMCPStats
+    public var protocolVersion: Int?
 
     public init(
         ok: Bool,
         service: String,
         mcpEnabled: Bool,
         allowsChanges: Bool,
-        stats: RemoteMCPStats
+        stats: RemoteMCPStats,
+        protocolVersion: Int? = nil
     ) {
         self.ok = ok
         self.service = service
         self.mcpEnabled = mcpEnabled
         self.allowsChanges = allowsChanges
         self.stats = stats
+        self.protocolVersion = protocolVersion
     }
 }
 
@@ -203,6 +206,11 @@ public struct RemoteMCPParingCode: Codable, Equatable, Sendable {
     }
 }
 
+public struct RemoteMCPDeviceInvite: Codable, Equatable, Sendable {
+    public let token: String
+    public let expiresAt: Date
+}
+
 public enum RemoteMCPError: Error, Equatable, Sendable {
     case invalidURL
     case missingSecret
@@ -239,7 +247,7 @@ public struct URLSessionRemoteMCPTransport: RemoteMCPHTTPTransport {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: AuthenticatedWorkerTransport(), delegateQueue: nil)
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, Int) {
@@ -285,15 +293,32 @@ public struct RemoteMCPSyncClient: Sendable {
         return try await request(path: "v1/pairing-code", method: "POST", body: Empty())
     }
 
+    public func requestDeviceInvite() async throws -> RemoteMCPDeviceInvite {
+        try await request(path: "v1/device-invite", method: "POST", body: Optional<Int>.none)
+    }
+
+    public func redeemDeviceInvite(_ token: String) async throws -> String {
+        struct Result: Decodable { let syncSecret: String }
+        let result: Result = try await request(path: "pair/device", method: "POST", body: ["token": token], authenticated: false)
+        return result.syncSecret
+    }
+
+    public func revokeAccess(deviceOnly: Bool) async throws {
+        struct Ack: Decodable { let ok: Bool }
+        let path = deviceOnly ? "v1/device-disconnect" : "v1/revoke"
+        let _: Ack = try await request(path: path, method: "POST", body: Optional<Int>.none)
+    }
+
     private func request<Body: Encodable, Output: Decodable>(
         path: String,
         method: String,
-        body: Body?
+        body: Body?,
+        authenticated: Bool = true
     ) async throws -> Output {
-        guard !syncSecret.isEmpty else { throw RemoteMCPError.missingSecret }
+        guard !authenticated || !syncSecret.isEmpty else { throw RemoteMCPError.missingSecret }
         var req = URLRequest(url: baseURL.appendingPathComponent(path))
         req.httpMethod = method
-        req.setValue("Bearer \(syncSecret)", forHTTPHeaderField: "Authorization")
+        if authenticated { req.setValue("Bearer \(syncSecret)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try Self.makeEncoder().encode(body)

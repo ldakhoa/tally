@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
+import { boundedBody, boundedJSON } from "../../worker-http.ts";
 import { handleMCPBody, type MCPHost } from "./mcp.ts";
+import { privateBudget, privateGoal, privatePlan, privateTransaction } from "./record-privacy.ts";
 import { todayKeyForOffsetMinutes } from "./money.ts";
 import {
   authorizationServerMetadata,
@@ -8,7 +10,9 @@ import {
   handleOAuthAuthorizePost,
   handleOAuthRegister,
   handleOAuthToken,
+  OAUTH_TOKEN_TTL_SECONDS,
   protectedResourceMetadata,
+  sha256Base64Url,
   type OAuthStore,
 } from "./oauth.ts";
 import { mergeBudget, mergeGoal, mergePlan, mergeTransaction } from "./sync.ts";
@@ -37,9 +41,9 @@ const DEFAULT_CONFIG: VaultConfig = {
   timeZoneOffsetMinutes: 480,
   currentMember: { id: "member-primary", name: "Me", avatarSymbol: "person.fill" },
   members: [{ id: "member-primary", name: "Me", avatarSymbol: "person.fill" }],
-  salaryHidden: false,
+  salaryHidden: true,
   allowsChanges: false,
-  mcpEnabled: true,
+  mcpEnabled: false,
   mcpToken: "",
 };
 
@@ -106,7 +110,26 @@ export class TallyVault extends DurableObject<Env> {
           client_id TEXT NOT NULL,
           created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS device_invites (
+          token_hash TEXT PRIMARY KEY,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS device_tokens (
+          token_hash TEXT PRIMARY KEY,
+          expires_at INTEGER NOT NULL
+        );
+        DELETE FROM oauth_tokens WHERE token NOT LIKE 'sha256:%';
       `);
+      const config = this.getConfig();
+      if (config.mcpToken && !config.mcpToken.startsWith("sha256:")) this.revokeAccess();
+      const migration = this.getMeta("record_privacy_version");
+      if (migration !== "1") {
+        this.scrubTable("transactions", privateTransaction);
+        this.scrubTable("budgets", privateBudget);
+        this.scrubTable("goals", privateGoal);
+        this.scrubTable("plans", privatePlan);
+        this.setMeta("record_privacy_version", "1");
+      }
     });
   }
 
@@ -143,7 +166,7 @@ export class TallyVault extends DurableObject<Env> {
 
   private saveConfig(next: VaultConfig): void {
     const previous = this.getConfig();
-    if (previous.mcpToken && next.mcpToken && previous.mcpToken !== next.mcpToken) {
+    if (previous.mcpToken !== next.mcpToken) {
       this.ctx.storage.sql.exec("DELETE FROM oauth_tokens");
       this.ctx.storage.sql.exec("DELETE FROM oauth_codes");
     }
@@ -214,14 +237,32 @@ export class TallyVault extends DurableObject<Env> {
     record: T,
     mcpRevision: number
   ): void {
+    const filtered = table === "transactions" ? privateTransaction(record as T & TransactionRecord)
+      : table === "budgets" ? privateBudget(record as T & BudgetLimitRecord)
+      : table === "goals" ? privateGoal(record as T & SavingsGoalRecord)
+      : privatePlan(record as T & InstallmentPlanRecord);
     this.ctx.storage.sql.exec(
       `INSERT OR REPLACE INTO ${table} (id, updated_at, is_deleted, payload, mcp_revision) VALUES (?, ?, ?, ?, ?)`,
       record.id,
       record.updatedAt,
       record.isDeleted ? 1 : 0,
-      JSON.stringify(record),
+      JSON.stringify(filtered),
       mcpRevision
     );
+  }
+
+  private scrubTable<T>(table: "transactions" | "budgets" | "goals" | "plans", scrub: (record: T) => T): void {
+    const sql = this.ctx.storage.sql;
+    let cursor = "";
+    for (;;) {
+      const rows = sql.exec(`SELECT id, payload FROM ${table} WHERE id > ? ORDER BY id LIMIT 100`, cursor).toArray();
+      if (rows.length === 0) return;
+      for (const row of rows) {
+        cursor = String(row.id);
+        const clean = JSON.stringify(scrub(JSON.parse(String(row.payload)) as T));
+        if (clean !== row.payload) sql.exec(`UPDATE ${table} SET payload = ? WHERE id = ?`, clean, cursor);
+      }
+    }
   }
 
   private getStats(): VaultStats {
@@ -253,10 +294,10 @@ export class TallyVault extends DurableObject<Env> {
       currentMember: req.currentMember ?? cfg.currentMember,
       members: req.members ?? cfg.members,
       partnerDisplayName: req.partnerDisplayName ?? cfg.partnerDisplayName,
-      salaryHidden: req.salaryHidden ?? cfg.salaryHidden,
-      allowsChanges: req.allowsChanges ?? cfg.allowsChanges,
-      mcpEnabled: req.mcpEnabled ?? cfg.mcpEnabled,
-      mcpToken: req.mcpToken ?? cfg.mcpToken,
+      salaryHidden: true,
+      allowsChanges: cfg.allowsChanges,
+      mcpEnabled: cfg.mcpEnabled,
+      mcpToken: cfg.mcpToken,
       exchangeRates: req.exchangeRates ?? cfg.exchangeRates,
     };
     this.saveConfig(nextCfg);
@@ -309,13 +350,15 @@ export class TallyVault extends DurableObject<Env> {
   }
 
   async patchConfig(patch: VaultConfigPatch): Promise<{ ok: true; configSummary: Record<string, unknown> }> {
+    const token = typeof patch.mcpToken === "string" && patch.mcpToken
+      ? await hashToken(patch.mcpToken) : undefined;
     const cfg = this.getConfig();
     const next: VaultConfig = {
       ...cfg,
       ...(patch.mcpEnabled !== undefined ? { mcpEnabled: patch.mcpEnabled } : {}),
       ...(patch.allowsChanges !== undefined ? { allowsChanges: patch.allowsChanges } : {}),
-      ...(patch.salaryHidden !== undefined ? { salaryHidden: patch.salaryHidden } : {}),
-      ...(patch.mcpToken !== undefined ? { mcpToken: patch.mcpToken } : {}),
+      salaryHidden: true,
+      ...(token !== undefined ? { mcpToken: token } : {}),
       ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
       ...(patch.timeZoneOffsetMinutes !== undefined
         ? { timeZoneOffsetMinutes: patch.timeZoneOffsetMinutes }
@@ -342,6 +385,52 @@ export class TallyVault extends DurableObject<Env> {
     this.setMeta("pairing_expires_at", String(expiresAtMs));
     this.setMeta("pairing_attempts", "0");
     return { code, expiresAt: new Date(expiresAtMs).toISOString() };
+  }
+
+  async createDeviceInvite(): Promise<{ token: string; expiresAt: string }> {
+    const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+    const hash = await hashToken(token);
+    const now = Date.now();
+    const expiresAt = now + 5 * 60_000;
+    this.ctx.storage.sql.exec("DELETE FROM device_invites WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("INSERT INTO device_invites VALUES (?, ?)", hash, expiresAt);
+    return { token, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  async redeemDeviceInvite(token: string): Promise<{ syncSecret: string } | null> {
+    if (!/^[0-9a-f]{64}$/.test(token)) return null;
+    const secret = "tld_" + crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+    const [inviteHash, secretHash] = await Promise.all([hashToken(token), hashToken(secret)]);
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const consumed = sql.exec("DELETE FROM device_invites WHERE token_hash = ? AND expires_at > ?", inviteHash, now);
+      if (consumed.rowsWritten === 0) return null;
+      sql.exec("DELETE FROM device_tokens WHERE expires_at <= ?", now);
+      sql.exec("INSERT INTO device_tokens VALUES (?, ?)", secretHash, now + 90 * 86_400_000);
+      return { syncSecret: secret };
+    });
+  }
+
+  async authorizesDevice(token: string): Promise<boolean> {
+    if (!/^tld_[0-9a-f]{64}$/.test(token)) return false;
+    const hash = await hashToken(token);
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM device_tokens WHERE token_hash = ? AND expires_at > ?", hash, Date.now()
+    ).toArray().length === 1;
+  }
+
+  async disconnectDevice(token: string): Promise<void> {
+    const hash = await hashToken(token);
+    this.ctx.storage.sql.exec("DELETE FROM device_tokens WHERE token_hash = ?", hash);
+  }
+
+  revokeAccess(): void {
+    this.ctx.storage.transactionSync(() => {
+      this.saveConfig({ ...this.getConfig(), mcpEnabled: false, allowsChanges: false, mcpToken: "" });
+      this.ctx.storage.sql.exec("DELETE FROM oauth_tokens; DELETE FROM oauth_codes; DELETE FROM device_tokens; DELETE FROM device_invites;");
+      for (const key of ["pairing_code", "pairing_expires_at", "pairing_attempts"]) this.deleteMeta(key);
+    });
   }
 
   // MARK: OAuthStore & MCPHost bridges
@@ -388,7 +477,6 @@ export class TallyVault extends DurableObject<Env> {
         this.deleteMeta("pairing_expires_at");
         this.deleteMeta("pairing_attempts");
       },
-      getMCPToken: () => this.getConfig().mcpToken,
       saveAuthCode: ({ code, clientId, redirectUri, codeChallenge, expiresAt }) => {
         this.ctx.storage.sql.exec(
           "INSERT OR REPLACE INTO oauth_codes (code, client_id, redirect_uri, code_challenge, expires_at, consumed) VALUES (?, ?, ?, ?, ?, 0)",
@@ -418,10 +506,11 @@ export class TallyVault extends DurableObject<Env> {
           codeChallenge: String(row.code_challenge),
         };
       },
-      saveAccessToken: (token, clientId, createdAt) => {
+      saveAccessToken: async (token, clientId, createdAt) => {
+        const hash = await hashToken(token);
         this.ctx.storage.sql.exec(
           "INSERT OR REPLACE INTO oauth_tokens (token, client_id, created_at) VALUES (?, ?, ?)",
-          token,
+          hash,
           clientId,
           createdAt
         );
@@ -430,16 +519,16 @@ export class TallyVault extends DurableObject<Env> {
   }
 
   private async isAuthorizedMCPToken(token: string): Promise<boolean> {
-    if (!token) return false;
+    if (token.length < 32 || token.length > 256) return false;
+    const hash = await hashToken(token);
     const expected = this.getConfig().mcpToken;
-    if (expected && (await constantTimeEqual(token, expected))) {
+    if (expected.startsWith("sha256:") && (await constantTimeEqual(hash, expected))) {
       return true;
     }
-    const rows = this.ctx.storage.sql.exec("SELECT token FROM oauth_tokens").toArray();
-    for (const row of rows) {
-      if (await constantTimeEqual(token, String(row.token))) return true;
-    }
-    return false;
+    const cutoff = new Date(Date.now() - OAUTH_TOKEN_TTL_SECONDS * 1_000).toISOString();
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM oauth_tokens WHERE token = ? AND created_at > ?", hash, cutoff
+    ).toArray().length === 1;
   }
 
   private makeMCPHost(): MCPHost {
@@ -454,7 +543,7 @@ export class TallyVault extends DurableObject<Env> {
           plans: this.readAll<InstallmentPlanRecord>("plans"),
           currency: cfg.currency,
           todayKey,
-          salaryHidden: cfg.salaryHidden,
+          salaryHidden: true,
           currentMemberID: cfg.currentMember.id,
           members: cfg.members,
         };
@@ -521,49 +610,51 @@ export class TallyVault extends DurableObject<Env> {
       return json({
         ok: true,
         service: "tally-mcp-server",
+        protocolVersion: 2,
         mcpEnabled: cfg.mcpEnabled,
         allowsChanges: cfg.allowsChanges,
         stats: this.getStats(),
       });
     }
     if (url.pathname === "/v1/sync" && request.method === "POST") {
-      const payload = (await request.json().catch(() => null)) as VaultSyncRequest | null;
+      const payload = await boundedJSON(request, 16_000_000) as VaultSyncRequest | null;
       if (!payload) return json({ error: "invalid_json" }, 400);
       return json(await this.sync(payload));
     }
     if (url.pathname === "/v1/config" && request.method === "POST") {
-      const payload = (await request.json().catch(() => null)) as VaultConfigPatch | null;
+      const payload = await boundedJSON(request, 8_192) as VaultConfigPatch | null;
       if (!payload) return json({ error: "invalid_json" }, 400);
       return json(await this.patchConfig(payload));
     }
     if (url.pathname === "/v1/pairing-code" && request.method === "POST") {
       return json(await this.createPairingCode());
     }
+    if (url.pathname === "/v1/device-invite" && request.method === "POST") {
+      return json(await this.createDeviceInvite());
+    }
+    if (url.pathname === "/pair/device" && request.method === "POST") {
+      const payload = await boundedJSON(request, 2_048) as { token?: unknown } | null;
+      const result = typeof payload?.token === "string" ? await this.redeemDeviceInvite(payload.token) : null;
+      return result ? json(result) : json({ error: "invalid_or_expired_invite" }, 401);
+    }
+    if (url.pathname === "/v1/device-disconnect" && request.method === "POST") {
+      await this.disconnectDevice(bearerToken(request));
+      return json({ ok: true });
+    }
+    if (url.pathname === "/v1/revoke" && request.method === "POST") {
+      this.revokeAccess();
+      return json({ ok: true });
+    }
 
     // MCP endpoints
-    const tokenMatch = /^\/u\/([^/]+)\/mcp$/.exec(url.pathname);
-    const isStandardMCP = url.pathname === "/mcp";
-
-    if (isStandardMCP || tokenMatch) {
-      let authorized = false;
-      if (tokenMatch) {
-        const pathToken = decodeURIComponent(tokenMatch[1]);
-        const expected = this.getConfig().mcpToken;
-        authorized = Boolean(expected) && (await constantTimeEqual(pathToken, expected));
-      } else {
-        const auth = request.headers.get("authorization") ?? "";
-        if (auth.toLowerCase().startsWith("bearer ")) {
-          const bearer = auth.slice(7).trim();
-          authorized = await this.isAuthorizedMCPToken(bearer);
-        }
-      }
-
-      if (!authorized) {
+    if (url.pathname === "/mcp") {
+      if (!(await this.isAuthorizedMCPToken(bearerToken(request)))) {
         return new Response("Missing or wrong bearer token\n", {
           status: 401,
           headers: {
             "Content-Type": "text/plain; charset=utf-8",
             "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+            "Cache-Control": "no-store",
             ...CORS_HEADERS,
           },
         });
@@ -596,7 +687,8 @@ export class TallyVault extends DurableObject<Env> {
         });
       }
 
-      const body = await request.text();
+      const body = await boundedBody(request, 128_000);
+      if (body === null) return json({ error: "request_too_large" }, 413, CORS_HEADERS);
       const reply = await handleMCPBody(body, this.makeMCPHost());
       if (reply === null) {
         return new Response(null, { status: 202, headers: CORS_HEADERS });
@@ -605,6 +697,7 @@ export class TallyVault extends DurableObject<Env> {
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
           ...CORS_HEADERS,
         },
       });
@@ -614,32 +707,39 @@ export class TallyVault extends DurableObject<Env> {
   }
 }
 
-async function isSyncAuthorized(request: Request, env: Env): Promise<boolean> {
-  const expected = env.TALLY_SYNC_SECRET?.trim() ?? "";
-  if (!expected) return false;
+function bearerToken(request: Request): string {
   const auth = request.headers.get("authorization") ?? "";
-  if (!auth.toLowerCase().startsWith("bearer ")) return false;
-  const token = auth.slice(7).trim();
-  return token.length > 0 && constantTimeEqual(token, expected);
+  return auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+}
+
+function hashToken(token: string): Promise<string> {
+  return sha256Base64Url(token).then(hash => `sha256:${hash}`);
+}
+
+async function isSyncAuthorized(token: string, env: Env): Promise<boolean> {
+  const expected = env.TALLY_SYNC_SECRET?.trim() ?? "";
+  return Boolean(expected && token) && constantTimeEqual(token, expected);
 }
 
 function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...extraHeaders },
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extraHeaders },
   });
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const id = env.VAULT.idFromName("household-default");
+    const stub = env.VAULT.get(id);
     if (url.pathname.startsWith("/v1/")) {
-      if (!(await isSyncAuthorized(request, env))) {
+      const token = bearerToken(request);
+      const devicePath = ["/v1/health", "/v1/sync", "/v1/device-disconnect"].includes(url.pathname);
+      if (!(await isSyncAuthorized(token, env)) && !(devicePath && await stub.authorizesDevice(token))) {
         return json({ error: "unauthorized" }, 401);
       }
     }
-    const id = env.VAULT.idFromName("household-default");
-    const stub = env.VAULT.get(id);
     return stub.fetch(request);
   },
 };

@@ -20,19 +20,14 @@ final class MCPSetupLinkTests: XCTestCase {
         XCTAssertNil(MCPSetupLink.normalizeWorkerURL("   "))
     }
 
-    func testPairingDeepLinkRoundTripAndValidation() throws {
-        let base = try XCTUnwrap(MCPSetupLink.normalizeWorkerURL("https://tally-mcp-server.abc.workers.dev"))
-        XCTAssertEqual(MCPSetupLink.mcpURL(baseURL: base), "https://tally-mcp-server.abc.workers.dev/mcp")
-        XCTAssertEqual(MCPSetupLink.quickConnectorURL(baseURL: base, token: "abc123"), "https://tally-mcp-server.abc.workers.dev/u/abc123/mcp")
-
-        let link = try XCTUnwrap(MCPSetupLink.pairingDeepLink(baseURL: base, syncSecret: "sync-xyz", accessToken: "tok-456"))
-        let parsed = try XCTUnwrap(MCPSetupLink.parsePairingDeepLink(link))
-        XCTAssertEqual(parsed.baseURL, base)
-        XCTAssertEqual(parsed.syncSecret, "sync-xyz")
-        XCTAssertEqual(parsed.accessToken, "tok-456")
-
-        XCTAssertNil(MCPSetupLink.parsePairingText("https://example.com/not-tally"))
-        XCTAssertNil(MCPSetupLink.parsePairingText("tally://log?amount=10"))
-        XCTAssertNil(MCPSetupLink.parsePairingText("tally://mcp?url=https://a.workers.dev&sync=only"))
+    func testDeviceInvitationRoundTripAndValidation() throws {
+        let base = try XCTUnwrap(MCPSetupLink.normalizeWorkerURL("https://tally.example"))
+        let token = String(repeating: "a", count: 64)
+        let link = try XCTUnwrap(MCPSetupLink.deviceInvitationURL(baseURL: base, token: token))
+        let invitation = try XCTUnwrap(MCPSetupLink.parseDeviceInvitation(link.absoluteString))
+        XCTAssertEqual(invitation.baseURL, base)
+        XCTAssertEqual(invitation.token, token)
+        XCTAssertNil(MCPSetupLink.parseDeviceInvitation("tally://log?amount=10"))
+        XCTAssertNil(MCPSetupLink.deviceInvitationURL(baseURL: base, token: "invalid"))
     }
 }

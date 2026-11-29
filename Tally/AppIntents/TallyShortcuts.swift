@@ -60,6 +60,7 @@ enum CategoryAppEnum: String, AppEnum {
 /// or "Tạo mục tiêu tiết kiệm đi Nhật 5000".
 /// Powered by Apple Foundation Models (on-device) or Claude according to Settings, with offline fallback.
 struct TellTallyIntent: AppIntent {
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
     static var title: LocalizedStringResource = "Tell Tally"
     static var description = IntentDescription(
         "Speak or type naturally in Vietnamese, English, or Chinese to log expenses, set budgets, create savings goals, or ask about spending."
@@ -127,7 +128,7 @@ struct AutoLogTransactionIntent: AppIntent {
             detectedSource = .bankNotification
         }
 
-        let client = settings.autoParseWithAI ? settings.makeAIClient() : nil
+        let client = settings.autoParseWithAI ? settings.makeOnDeviceParsingClient() : nil
         guard let parsed = await AITransactionParser.parse(
             text: input,
             source: detectedSource,
@@ -158,9 +159,9 @@ struct AutoLogTransactionIntent: AppIntent {
             type: parsed.type,
             category: parsed.category,
             dayKey: parsed.dayKey,
+            minuteOfDay: TransactionTimeResolver.minuteOfDay(text: input, dayKey: parsed.dayKey, reference: Date()),
             note: resolved.note,
             source: detectedSource,
-            rawSourceText: input,
             originalAmountMinor: resolved.originalAmountMinor,
             originalCurrencyCode: resolved.originalCurrencyCode,
             exchangeRate: resolved.exchangeRate,
@@ -254,7 +255,7 @@ struct LogApplePayTransactionIntent: AppIntent {
         )
         var finalName = parsed.merchantName
 
-        if settings.autoParseWithAI, let client = settings.makeAIClient(),
+        if settings.autoParseWithAI, let client = settings.makeOnDeviceParsingClient(),
            let aiDraft = await AITransactionParser.parse(
             text: parsed.rawSummary,
             source: .applePay,
@@ -287,9 +288,10 @@ struct LogApplePayTransactionIntent: AppIntent {
             amountMajor: settings.currency.toMajor(max(1, resolved.amountMinor)),
             type: .expense,
             category: category,
+            // The Wallet automation fires at tap time, so "now" is the purchase time.
+            minuteOfDay: DateKey.minuteOfDay(from: Date()),
             note: resolved.note,
             source: .applePay,
-            rawSourceText: parsed.rawSummary,
             originalAmountMinor: resolved.originalAmountMinor,
             originalCurrencyCode: resolved.originalCurrencyCode,
             exchangeRate: resolved.exchangeRate,
@@ -337,7 +339,7 @@ struct LogTransactionFromTextIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let settings = AppSettings()
-        let client = settings.autoParseWithAI ? settings.makeAIClient() : nil
+        let client = settings.autoParseWithAI ? settings.makeOnDeviceParsingClient() : nil
 
         guard let parsed = await AITransactionParser.parse(
             text: text,
@@ -369,9 +371,9 @@ struct LogTransactionFromTextIntent: AppIntent {
             type: parsed.type,
             category: parsed.category,
             dayKey: parsed.dayKey,
+            minuteOfDay: TransactionTimeResolver.minuteOfDay(text: text, dayKey: parsed.dayKey, reference: Date()),
             note: resolved.note,
             source: source.domainSource,
-            rawSourceText: text,
             originalAmountMinor: resolved.originalAmountMinor,
             originalCurrencyCode: resolved.originalCurrencyCode,
             exchangeRate: resolved.exchangeRate,
@@ -445,6 +447,7 @@ struct QuickLogExpenseIntent: AppIntent {
             amountMajor: settings.currency.toMajor(max(1, resolved.amountMinor)),
             type: domainCat.transactionType,
             category: domainCat,
+            minuteOfDay: DateKey.minuteOfDay(from: Date()),
             note: resolved.note,
             source: .shortcut,
             originalAmountMinor: resolved.originalAmountMinor,
@@ -478,6 +481,7 @@ struct GetSpendingSummaryIntent: AppIntent {
     static var title: LocalizedStringResource = "Get Spending Summary"
     static var description = IntentDescription("Returns today's and this month's household spending from Tally.")
     static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {

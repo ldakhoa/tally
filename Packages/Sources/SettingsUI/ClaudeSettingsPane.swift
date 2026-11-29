@@ -79,6 +79,18 @@ struct ClaudeSettingsPane: View {
 
             // Claude (Anthropic API) section
             if settings.aiProvider != .appleIntelligence {
+            Section {
+                Toggle(isOn: $settings.allowsAnthropicDataSharing) {
+                    Text(L10n.text(lang, en: "Allow Anthropic to process my data", vi: "Cho phép Anthropic xử lý dữ liệu của tôi", zh: "允许 Anthropic 处理我的数据"))
+                }
+            } footer: {
+                formSectionFooter(L10n.text(
+                    lang,
+                    en: "When you use Claude, Anthropic receives your messages, attachments, and financial context needed to answer or act. Only enable this if you agree to send this data to Anthropic.",
+                    vi: "Khi bạn dùng Claude, Anthropic nhận tin nhắn, tệp đính kèm và dữ liệu tài chính cần thiết để trả lời hoặc thực hiện yêu cầu. Chỉ bật nếu bạn đồng ý gửi dữ liệu này.",
+                    zh: "使用 Claude 时，Anthropic 会接收您的消息、附件，以及回答或执行请求所需的财务信息。请在同意发送这些数据后开启。"
+                ))
+            }
             // Connection status card (Onsite style)
             Section {
                 HStack(alignment: .top, spacing: 12) {

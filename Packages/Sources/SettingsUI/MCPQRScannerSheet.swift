@@ -8,7 +8,7 @@ import UIKit
 
 struct MCPQRScannerSheet: View {
     let language: AppLanguage
-    let onScanned: (MCPPairingPayload) -> Void
+    let onScanned: (MCPDeviceInvitation) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -166,7 +166,7 @@ struct MCPQRScannerSheet: View {
     }
 
     private func handleScannedCode(_ raw: String, lang: AppLanguage) {
-        if let payload = MCPSetupLink.parsePairingText(raw) {
+        if let payload = MCPSetupLink.parseDeviceInvitation(raw) {
             onScanned(payload)
             dismiss()
         } else {
@@ -181,7 +181,7 @@ struct MCPQRScannerSheet: View {
 
     private func pasteFromClipboard(lang: AppLanguage) {
         guard let raw = UIPasteboard.general.string,
-              let payload = MCPSetupLink.parsePairingText(raw)
+              let payload = MCPSetupLink.parseDeviceInvitation(raw)
         else {
             feedbackMessage = L10n.text(
                 lang,

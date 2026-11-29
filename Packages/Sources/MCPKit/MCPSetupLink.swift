@@ -1,18 +1,22 @@
 import Foundation
 
-/// Parsed Cloud MCP pairing credentials from a `tally://mcp?...` deep link or QR code.
-public struct MCPPairingPayload: Equatable, Identifiable, Sendable {
+/// Administrative credentials returned by a local Worker deployment.
+public struct MCPPairingPayload: Equatable, Sendable {
     public var baseURL: URL
     public var syncSecret: String
     public var accessToken: String
-
-    public var id: String { "\(baseURL.absoluteString)|\(accessToken)" }
 
     public init(baseURL: URL, syncSecret: String, accessToken: String) {
         self.baseURL = baseURL
         self.syncSecret = syncSecret
         self.accessToken = accessToken
     }
+}
+
+public struct MCPDeviceInvitation: Equatable, Identifiable, Sendable {
+    public let id = UUID()
+    public let baseURL: URL
+    public let token: String
 }
 
 /// Pure helpers for building and parsing Cloud & Local MCP URLs and pairing links.
@@ -35,7 +39,7 @@ public enum MCPSetupLink {
         guard var comps = URLComponents(string: withScheme),
               let scheme = comps.scheme?.lowercased(),
               let host = comps.host?.lowercased(),
-              !host.isEmpty
+              !host.isEmpty, comps.user == nil, comps.password == nil
         else { return nil }
 
         if scheme == "http" {
@@ -59,67 +63,33 @@ public enum MCPSetupLink {
         baseURL.appendingPathComponent("mcp").absoluteString
     }
 
-    public static func quickConnectorURL(baseURL: URL, token: String) -> String {
-        baseURL
-            .appendingPathComponent("u")
-            .appendingPathComponent(token)
-            .appendingPathComponent("mcp")
-            .absoluteString
+    public static func deviceInvitationURL(baseURL: URL, token: String) -> URL? {
+        guard baseURL.scheme == "https", isInviteToken(token) else { return nil }
+        var components = URLComponents()
+        components.scheme = "tally"
+        components.host = "mcp"
+        components.queryItems = [.init(name: "url", value: baseURL.absoluteString), .init(name: "invite", value: token)]
+        return components.url
+    }
+
+    public static func parseDeviceInvitation(_ raw: String) -> MCPDeviceInvitation? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.utf8.count <= 2_048, let components = URLComponents(string: text),
+              components.scheme == "tally", components.host == "mcp", components.path.isEmpty,
+              components.user == nil, components.password == nil, components.port == nil, components.fragment == nil,
+              let items = components.queryItems, items.count == 2,
+              let url = items.first(where: { $0.name == "url" })?.value,
+              let base = normalizeWorkerURL(url), base.scheme == "https",
+              let token = items.first(where: { $0.name == "invite" })?.value, isInviteToken(token)
+        else { return nil }
+        return MCPDeviceInvitation(baseURL: base, token: token)
+    }
+
+    private static func isInviteToken(_ token: String) -> Bool {
+        token.utf8.count == 64 && token.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     public static func localQuickURL(port: Int, token: String) -> String {
         "http://127.0.0.1:\(port)/u/\(token)/mcp"
-    }
-
-    /// Builds `tally://mcp?url=...&sync=...&token=...` for QR codes, AirDrop, and `tools/deploy-mcp`.
-    public static func pairingDeepLink(baseURL: URL, syncSecret: String, accessToken: String) -> URL? {
-        let sync = syncSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sync.isEmpty, !token.isEmpty else { return nil }
-        var comps = URLComponents()
-        comps.scheme = "tally"
-        comps.host = "mcp"
-        comps.queryItems = [
-            URLQueryItem(name: "url", value: baseURL.absoluteString),
-            URLQueryItem(name: "sync", value: sync),
-            URLQueryItem(name: "token", value: token),
-        ]
-        return comps.url
-    }
-
-    public static func parsePairingDeepLink(_ url: URL) -> MCPPairingPayload? {
-        guard url.scheme?.lowercased() == "tally",
-              url.host?.lowercased() == "mcp",
-              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        else { return nil }
-
-        var rawURL = ""
-        var sync = ""
-        var token = ""
-        for item in comps.queryItems ?? [] {
-            guard let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
-                continue
-            }
-            switch item.name.lowercased() {
-            case "url": rawURL = value
-            case "sync": sync = value
-            case "token": token = value
-            default: break
-            }
-        }
-
-        guard let baseURL = normalizeWorkerURL(rawURL),
-              !sync.isEmpty,
-              !token.isEmpty
-        else { return nil }
-
-        return MCPPairingPayload(baseURL: baseURL, syncSecret: sync, accessToken: token)
-    }
-
-    public static func parsePairingText(_ raw: String) -> MCPPairingPayload? {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return nil
-        }
-        return parsePairingDeepLink(url)
     }
 }

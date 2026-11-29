@@ -1,7 +1,9 @@
 import BudgetKit
 import CloudKit
+import CryptoKit
 import Foundation
 import Observation
+import Persistence
 import SyncKit
 import TallyCore
 
@@ -40,6 +42,7 @@ public final class CloudSync: CKSyncEngineDelegate {
     @ObservationIgnored private var sendKick: Task<Void, Never>?
     @ObservationIgnored private var accountObserver: NSObjectProtocol?
     @ObservationIgnored private var hasStarted = false
+    @ObservationIgnored private var lifecycleRevision = 0
     @ObservationIgnored private lazy var systemFields = CloudSystemFieldsStore(fileURL: systemFieldsURL)
     @ObservationIgnored private var conflictGuard = ConflictRetryGuard()
     @ObservationIgnored private var batchSizer = BatchSizer()
@@ -98,7 +101,7 @@ public final class CloudSync: CKSyncEngineDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reconcile() }
+            MainActor.assumeIsolated { self?.pauseForAccountChange() }
         }
 
         reconcile()
@@ -137,6 +140,7 @@ public final class CloudSync: CKSyncEngineDelegate {
             defer { isSyncing = false }
             do {
                 try await engine.fetchChanges()
+                guard self.engine === engine else { return }
                 if let store {
                     enqueueLocalChanges(fullUploadRecords(store: store), scheduleSend: false)
                 }
@@ -169,7 +173,8 @@ public final class CloudSync: CKSyncEngineDelegate {
     /// Creates or fetches the zone-wide `CKShare` on `TallyHousehold` so the owner can invite
     /// their wife via Apple's native `UICloudSharingController` (Messages, AirDrop, Mail, etc.).
     public func prepareHouseholdShare() async throws -> (CKShare, CKContainer) {
-        guard let identifier = Self.containerIdentifier else {
+        guard phase == .running, settings?.cloudZoneRole == .privateOwner,
+              let identifier = Self.containerIdentifier else {
             throw NSError(domain: "TallyCloud", code: 1, userInfo: [NSLocalizedDescriptionKey: "iCloud container is not configured for this build."])
         }
         let container = self.container ?? CKContainer(identifier: identifier)
@@ -198,26 +203,24 @@ public final class CloudSync: CKSyncEngineDelegate {
 
     /// Called by the AppDelegate/SceneDelegate when the wife taps the iCloud invitation link.
     public func acceptShare(metadata: CKShare.Metadata) async {
-        guard let identifier = Self.containerIdentifier, let settings else { return }
+        guard let identifier = Self.containerIdentifier, metadata.containerIdentifier == identifier,
+              let settings else { return }
         let container = self.container ?? CKContainer(identifier: identifier)
         self.container = container
+        let revision = lifecycleRevision
         isSyncing = true
         defer { isSyncing = false }
 
         do {
+            let account = try await container.userRecordID().recordName
+            guard lifecycleRevision == revision else { return }
             _ = try await container.accept(metadata)
-            // Discover the shared zone in sharedCloudDatabase.
-            let zones = try await container.sharedCloudDatabase.allRecordZones()
-            if let sharedZone = zones.first(where: { $0.zoneID.zoneName == CloudZoneRole.defaultZoneName }) ?? zones.first {
-                settings.cloudZoneRole = .sharedParticipant(
-                    zoneName: sharedZone.zoneID.zoneName,
-                    ownerName: sharedZone.zoneID.ownerName
-                )
-                settings.syncsWithICloud = true
-                await stopEngine(clearState: true)
-                await startEngine()
-                problem = nil
-            }
+            guard lifecycleRevision == revision else { return }
+            let zone = metadata.share.recordID.zoneID
+            let role = CloudZoneRole.sharedParticipant(zoneName: zone.zoneName, ownerName: zone.ownerName)
+            try switchLedger(account: account, role: role)
+            settings.syncsWithICloud = true
+            await startEngine()
         } catch {
             problem = error.localizedDescription
         }
@@ -225,14 +228,47 @@ public final class CloudSync: CKSyncEngineDelegate {
 
     /// Leaves the shared household and returns this device to its own private iCloud zone.
     public func switchToPrivateHousehold() async {
-        guard let settings else { return }
-        settings.cloudZoneRole = .privateOwner
-        activeShare = nil
-        participantNames = []
-        await stopEngine(clearState: true)
-        if settings.syncsWithICloud {
-            await startEngine()
+        guard let settings, let account = settings.cloudLedgerAccount else { return }
+        do {
+            try switchLedger(account: account, role: .privateOwner)
+            if settings.syncsWithICloud { await startEngine() }
+        } catch {
+            problem = error.localizedDescription
         }
+    }
+
+    private func switchLedger(account: String, role: CloudZoneRole) throws {
+        guard let settings, let store else { return }
+        let scope = Self.storageScope(account: account, role: role)
+        if settings.originalLedgerScope == nil {
+            let originalAccount = settings.cloudLedgerAccount ?? account
+            settings.originalLedgerScope = Self.storageScope(account: originalAccount, role: settings.cloudZoneRole)
+        }
+        let id = settings.originalLedgerScope == scope ? AppStore.localLedgerID : scope
+        let previousID = store.ledgerID
+        if settings.cloudLedgerAccount != account || settings.cloudZoneRole != role || id != previousID {
+            let old = detachEngine(clearState: true)
+            Task { await old?.cancelOperations() }
+            activeShare = nil
+            participantNames = []
+            lastSynced = nil
+        }
+        try store.selectLedger(id)
+        settings.selectLedgerCurrency(from: previousID, to: id)
+        settings.cloudLedgerAccount = account
+        settings.cloudZoneRole = role
+    }
+
+    private static func storageScope(account: String, role: CloudZoneRole) -> String {
+        let components: [String]
+        switch role {
+        case .privateOwner:
+            components = [account, "private"]
+        case .sharedParticipant(let zone, let owner):
+            components = [account, "shared", zone, owner]
+        }
+        let key = components.map { "\($0.utf8.count):\($0)" }.joined()
+        return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     public func refreshShareSummary() async {
@@ -265,7 +301,9 @@ public final class CloudSync: CKSyncEngineDelegate {
     // MARK: - Engine Lifecycle
 
     private func startEngine() async {
-        guard let settings, let identifier = Self.containerIdentifier else { return }
+        guard let settings, settings.syncsWithICloud, engine == nil,
+              let identifier = Self.containerIdentifier else { return }
+        let revision = lifecycleRevision
         let container = self.container ?? CKContainer(identifier: identifier)
         self.container = container
         phase = .checkingAccount
@@ -285,6 +323,22 @@ public final class CloudSync: CKSyncEngineDelegate {
             phase = .noAccount
             return
         default:
+            phase = .accountUnavailable
+            return
+        }
+
+        do {
+            let account = try await container.userRecordID().recordName
+            guard engine == nil, lifecycleRevision == revision, settings.syncsWithICloud else { return }
+            let role: CloudZoneRole = if let previous = settings.cloudLedgerAccount, previous != account {
+                .privateOwner
+            } else {
+                settings.cloudZoneRole
+            }
+            try switchLedger(account: account, role: role)
+        } catch {
+            guard lifecycleRevision == revision || settings.syncsWithICloud else { return }
+            problem = error.localizedDescription
             phase = .accountUnavailable
             return
         }
@@ -338,6 +392,7 @@ public final class CloudSync: CKSyncEngineDelegate {
     /// changes) and the cached system fields are deleted too.
     @discardableResult
     private func detachEngine(clearState: Bool) -> CKSyncEngine? {
+        lifecycleRevision &+= 1
         sendKick?.cancel()
         sendKick = nil
         let old = engine
@@ -353,6 +408,21 @@ public final class CloudSync: CKSyncEngineDelegate {
             systemFields.removeAll()
         }
         return old
+    }
+
+    private func pauseForAccountChange() {
+        guard settings?.syncsWithICloud == true || engine != nil else { return }
+        let old = detachEngine(clearState: true)
+        settings?.syncsWithICloud = false
+        activeShare = nil
+        participantNames = []
+        phase = .off
+        isSyncing = false
+        problem = L10n.text(settings?.language ?? .english,
+                            en: "Your iCloud account changed. Turn sync back on to open the new account’s ledger.",
+                            vi: "Tài khoản iCloud đã thay đổi. Hãy bật lại đồng bộ để mở sổ của tài khoản mới.",
+                            zh: "iCloud 帐户已更改。重新开启同步以打开新帐户的账本。")
+        Task { await old?.cancelOperations() }
     }
 
     /// Stops syncing after the zone was lost for a reason the user must decide on (purge,
@@ -412,10 +482,7 @@ public final class CloudSync: CKSyncEngineDelegate {
         case .stateUpdate(let update):
             saveEngineState(update.stateSerialization)
         case .accountChange:
-            Task {
-                await stopEngine(clearState: true)
-                reconcile()
-            }
+            pauseForAccountChange()
         case .fetchedRecordZoneChanges(let changes):
             var txs: [TransactionRecord] = []
             var budgets: [BudgetLimitRecord] = []
@@ -729,7 +796,10 @@ public final class CloudSync: CKSyncEngineDelegate {
         )
         guard !batchChanges.isEmpty else { return nil }
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: batchChanges) { recordID in
-            let record = await MainActor.run { self.encodeRecord(for: recordID) }
+            let record = await MainActor.run {
+                guard self.isCurrentEngine(engineID), self.activeZoneID == recordID.zoneID else { return nil as CKRecord? }
+                return self.encodeRecord(for: recordID)
+            }
             if record == nil {
                 // The local record no longer exists: drop the pending save (Apple's sample).
                 syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])

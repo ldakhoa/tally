@@ -2,6 +2,16 @@ import Foundation
 import SwiftData
 
 public enum AppStore {
+    public static let localLedgerID = "local"
+    private static let ledgerKey = "tally.ledger.active"
+
+    public static var activeLedgerID: String {
+        get { UserDefaults.standard.string(forKey: ledgerKey) ?? localLedgerID }
+        set { UserDefaults.standard.set(newValue, forKey: ledgerKey) }
+    }
+
+    @MainActor private static var scopedContainers: [String: ModelContainer] = [:]
+
     public static let schema = Schema([
         SDTransaction.self,
         SDBudgetLimit.self,
@@ -27,4 +37,14 @@ public enum AppStore {
             return try! ModelContainer(for: schema, configurations: [mem])
         }
     }()
+
+    @MainActor
+    public static func ledgerContainer(for id: String) throws -> ModelContainer {
+        if id == localLedgerID { return container }
+        if let existing = scopedContainers[id] { return existing }
+        let config = ModelConfiguration("Tally-\(id)", schema: schema, cloudKitDatabase: .none)
+        let scoped = try ModelContainer(for: schema, configurations: [config])
+        scopedContainers[id] = scoped
+        return scoped
+    }
 }

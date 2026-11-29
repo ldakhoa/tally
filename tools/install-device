@@ -77,7 +77,7 @@ echo "== Release build for $name"
 log="$(mktemp -t install-tally-build)"
 if ! xcodebuild -project Tally.xcodeproj -scheme Tally -configuration Release \
     -destination 'generic/platform=iOS' -derivedDataPath build -allowProvisioningUpdates \
-    build >"$log" 2>&1 </dev/null; then
+    TALLY_APS_ENVIRONMENT=development build >"$log" 2>&1 </dev/null; then
     grep -E "error:" "$log" | sort -u | head -20
     echo "Build failed; nothing installed. Full log: $log" >&2
     exit 1

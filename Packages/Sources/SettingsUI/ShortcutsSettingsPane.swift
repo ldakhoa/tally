@@ -5,8 +5,8 @@ import SharedUI
 import SwiftUI
 import TallyCore
 
-/// 1-tap installable Apple Shortcuts (via iCloud Shortcut links or bundled signed `.shortcut` files),
-/// guided Apple Pay / Bank Email / Bank SMS onboarding, and live parser tester.
+/// Streamlined Auto-Capture & Apple Shortcuts settings:
+/// 1) Apple Pay quick-start card, 2) ready-made Shortcuts & email/SMS guides, 3) collapsible Advanced tools.
 struct ShortcutsSettingsPane: View {
     @Environment(AppSettings.self) private var settings
     @Environment(BudgetStore.self) private var store
@@ -17,6 +17,7 @@ struct ShortcutsSettingsPane: View {
     @State private var isTesting = false
     @State private var sharingShortcutURL: ShortcutFileItem?
     @State private var activeOnboardingGuide: ShortcutGuideKind?
+    @State private var showParserTester = false
     @State private var showICloudLinks = false
     @State private var shareSheetLinkDraft = ""
     @State private var quickSpendLinkDraft = ""
@@ -29,21 +30,19 @@ struct ShortcutsSettingsPane: View {
         let url: URL
     }
 
-    private var applePayLatestTransaction: TransactionRecord? {
-        latestTransaction(for: .applePay)
-    }
-
     var body: some View {
         @Bindable var settings = settings
         let lang = settings.language
 
         Form {
-            // Section 0: Apple Pay Quick-Start Hero
+            // Section 1: Apple Pay
             Section {
                 applePayHeroCard(lang: lang)
+            } header: {
+                formSectionHeader("Apple Pay")
             }
 
-            // Section 1: 1-Tap Ready-Made Shortcuts
+            // Section 2: Shortcuts & Auto-Capture
             Section {
                 shortcutInstallRow(
                     template: .shareSheet,
@@ -89,64 +88,8 @@ struct ShortcutsSettingsPane: View {
                     )
                 }
 
-                DisclosureGroup(isExpanded: $showICloudLinks) {
-                    iCloudLinksEditor(lang: lang)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.text(lang, en: "1-Tap iCloud Shortcut Links", vi: "Link iCloud cài phím tắt 1 chạm", zh: "一键安装 iCloud 快捷指令链接"))
-                            .font(.appBodyMedium)
-                        Text(L10n.text(
-                            lang,
-                            en: "Paste icloud.com/shortcuts links to skip the iOS share sheet",
-                            vi: "Dán link icloud.com/shortcuts để nhảy thẳng vào Phím tắt Apple",
-                            zh: "粘贴 icloud.com/shortcuts 链接，跳过共享菜单直接添加"
-                        ))
-                        .font(.appCaption)
-                        .foregroundStyle(Color.textSecondary)
-                    }
-                }
-            } header: {
-                formSectionHeader(L10n.text(lang, en: "1-Tap Ready-Made Shortcuts", vi: "Cài phím tắt làm sẵn (1 chạm)", zh: "一键安装现成快捷指令"))
-            } footer: {
-                formSectionFooter(L10n.text(
-                    lang,
-                    en: "When an iCloud link is saved, tapping Add Shortcut jumps straight into Apple Shortcuts. Without a link on iPhone, tap Install → choose Shortcuts in the share sheet → Add Shortcut.",
-                    vi: "Khi đã lưu link iCloud, bấm Thêm phím tắt sẽ mở thẳng ứng dụng Phím tắt. Nếu chưa có link trên iPhone, bấm Cài đặt → chọn Phím tắt trong bảng chia sẻ → Thêm phím tắt.",
-                    zh: "保存 iCloud 链接后，点击“添加快捷指令”将直接跳转 Apple 快捷指令。未设置链接时，在 iPhone 上点安装 → 在共享菜单选择“快捷指令”→“添加快捷指令”。"
-                ))
-            }
-
-            // Section 2: Automatic Background Capture (Guided Setups)
-            Section {
-                Button {
-                    openShortcutsAutomations()
-                } label: {
-                    HStack {
-                        SettingsIconTile(symbol: "arrow.up.forward.app.fill", tint: .ink, size: 30)
-                        VStack(alignment: .leading, spacing: 2) {
-                            #if os(macOS)
-                            Text(L10n.text(lang, en: "Open Apple Shortcuts on Mac", vi: "Mở Phím tắt Apple trên Mac", zh: "在 Mac 上打开 Apple 快捷指令"))
-                                .font(.appBodyMedium)
-                            Text(L10n.text(lang, en: "Quick Spend & Share Sheet run on Mac; Wallet/SMS triggers run on iPhone or iPad and sync via iCloud", vi: "Ghi nhanh & Chia sẻ chạy trên Mac; tự động hoá Wallet/SMS chạy trên iPhone/iPad và đồng bộ iCloud", zh: "快速记账与共享菜单可在 Mac 运行；钱包/短信自动化在 iPhone/iPad 触发并通过 iCloud 同步"))
-                                .font(.appCaption)
-                                .foregroundStyle(Color.textSecondary)
-                            #else
-                            Text(L10n.text(lang, en: "Open Apple Shortcuts → Automations", vi: "Mở Phím tắt Apple → Tự động hoá", zh: "打开 Apple 快捷指令 → 自动化"))
-                                .font(.appBodyMedium)
-                            Text(L10n.text(lang, en: "iOS requires picking the trigger once per device", vi: "iOS yêu cầu tự chọn bộ kích hoạt 1 lần trên mỗi máy", zh: "iOS 要求每台设备手动选择一次触发条件"))
-                                .font(.appCaption)
-                                .foregroundStyle(Color.textSecondary)
-                            #endif
-                        }
-                        Spacer()
-                        CozyUIIcon(.chevronRight, size: 14, color: Color.textSecondary)
-                    }
-                }
-                .buttonStyle(.themedPlain)
-
-                ForEach(ShortcutGuideKind.allCases) { guide in
-                    guidedSetupRow(guide, lang: lang)
-                }
+                guidedSetupRow(.bankEmail, lang: lang)
+                guidedSetupRow(.bankSMS, lang: lang)
 
                 Toggle(isOn: $settings.flagAutoCapturedForReview) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -157,87 +100,36 @@ struct ShortcutsSettingsPane: View {
                     }
                 }
             } header: {
-                formSectionHeader(L10n.text(lang, en: "Automatic Background Capture (Guided)", vi: "Tự động ghi ngầm (Có hướng dẫn)", zh: "后台自动记账（分步引导）"))
+                formSectionHeader(L10n.text(lang, en: "Shortcuts & Auto-Capture", vi: "Phím tắt & Tự động ghi", zh: "快捷指令与自动记账"))
             }
 
-            // Section 3: Interactive Bank Alert & Apple Pay Parser Tester
+            // Section 3: Advanced (collapsed by default)
             Section {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        presetChip("Apple Pay") {
-                            sampleInput = "Apple Pay S$14.80 at YA KUN KAYA TOAST DBS Live Fresh"
-                        }
-                        presetChip("DBS Card") {
-                            sampleInput = "DBS Alert: A transaction of SGD 18.50 was made on your DBS Card at FAIRPRICE on 2026-11-23."
-                        }
-                        presetChip("PayNow") {
-                            sampleInput = "You have transferred SGD 32.00 via PayNow to KOPITIAM HAWKER."
-                        }
-                        presetChip("VN Bank") {
-                            sampleInput = "SD TK 190382910 -125,000 VND luc 09:15 tai HIGHLANDS COFFEE"
-                        }
-                        presetChip("Trust FX") {
-                            sampleInput = "0% FX fees! You've spent HKD 83.75 using Freedom credit card at PinDuoDuo HONG KONG HK on 25 Nov 2026 04:30SGT. You’ll receive estimated S$0.07 cashback*. Not you? Alert us via Trust app."
-                        }
-                    }
-                }
-
-                TextEditor(text: $sampleInput)
-                    .font(.appSecondary)
-                    .frame(minHeight: 74)
-
-                Button {
-                    Task { await testParse() }
+                DisclosureGroup(isExpanded: $showParserTester) {
+                    parserTesterContent(lang: lang)
                 } label: {
-                    if isTesting {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(L10n.text(lang, en: "Testing…", vi: "Đang thử…", zh: "测试中…"))
-                        }
-                    } else {
-                        HStack(spacing: 6) {
-                            CozyUIIcon(.play, size: 14, color: Color.onInk)
-                            Text(L10n.text(lang, en: "Test parser on this text", vi: "Thử đọc đoạn tin nhắn này", zh: "测试解析此文本"))
-                        }
-                    }
+                    Text(L10n.text(lang, en: "Test Bank & Apple Pay Parser", vi: "Thử bộ đọc thông báo & Apple Pay", zh: "测试银行通知与 Apple Pay 解析"))
+                        .font(.appBodyMedium)
                 }
-                .pillButton(prominent: true)
 
-                if let parsed = parsedPreview {
-                    let curCode = parsed.currencyCode ?? settings.currency.rawValue
-                    let origMinor = CurrencyCode.toStorageMinor(parsed.amountMajor, currencyCode: curCode)
-                    let isForeign = curCode != settings.currency.rawValue
-                    let resolved = AITransactionParser.resolvedAmountAndNote(
-                        for: parsed,
-                        targetCurrency: settings.currency,
-                        language: lang
-                    )
-                    HStack(spacing: 12) {
-                        CategoryBadge(category: parsed.category, size: 36)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(parsed.name).font(.appBodyMedium)
-                            Text("\(parsed.category.title(in: lang)) · \(parsed.type.title(in: lang)) · \(parsed.parsedByAI ? "AI" : "Offline")")
-                                .font(.appCaption)
-                                .foregroundStyle(Color.textSecondary)
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            if isForeign {
-                                Text(MoneyFormat.format(minor: resolved.amountMinor, currency: settings.currency, language: lang))
-                                    .font(.appAmount)
-                                Text(MoneyFormat.format(minor: origMinor, currencyCode: curCode, language: lang))
-                                    .font(.appCaption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(Color.textSecondary)
-                            } else {
-                                Text(MoneyFormat.format(minor: origMinor, currencyCode: curCode, language: lang))
-                                    .font(.appAmount)
-                            }
-                        }
+                DisclosureGroup(isExpanded: $showICloudLinks) {
+                    iCloudLinksEditor(lang: lang)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.text(lang, en: "1-Tap iCloud Shortcut Links", vi: "Link iCloud cài phím tắt 1 chạm", zh: "一键安装 iCloud 快捷指令链接"))
+                            .font(.appBodyMedium)
+                        Text(L10n.text(
+                            lang,
+                            en: "Optional: paste icloud.com/shortcuts links to skip the iOS share sheet",
+                            vi: "Tuỳ chọn: dán link icloud.com/shortcuts để nhảy thẳng vào Phím tắt Apple",
+                            zh: "可选：粘贴 icloud.com/shortcuts 链接以跳过共享菜单"
+                        ))
+                        .font(.appCaption)
+                        .foregroundStyle(Color.textSecondary)
                     }
                 }
             } header: {
-                formSectionHeader(L10n.text(lang, en: "Test Bank Alert & Apple Pay Parser", vi: "Thử bộ đọc thông báo & Apple Pay", zh: "测试银行通知与 Apple Pay 解析"))
+                formSectionHeader(L10n.text(lang, en: "Advanced", vi: "Nâng cao", zh: "高级"))
             }
         }
         .cozyGroupedForm()
@@ -255,10 +147,10 @@ struct ShortcutsSettingsPane: View {
         #endif
     }
 
-    // MARK: - Section 0: Apple Pay Quick-Start Hero
+    // MARK: - Section 1: Apple Pay Hero
 
     private func applePayHeroCard(lang: AppLanguage) -> some View {
-        let latest = applePayLatestTransaction
+        let latest = latestTransaction(for: .applePay)
         let isCompleted = settings.isShortcutGuideCompleted(.applePay)
 
         return HStack(alignment: .top, spacing: 12) {
@@ -279,7 +171,7 @@ struct ShortcutsSettingsPane: View {
                     } else if isCompleted {
                         Tag(text: L10n.text(lang, en: "Ready", vi: "Sẵn sàng", zh: "已就绪"), color: .info)
                     } else {
-                        Tag(text: L10n.text(lang, en: "~30 sec", vi: "~30 giây", zh: "约 30 秒"), color: .accent)
+                        Tag(text: L10n.text(lang, en: "2 steps", vi: "2 bước", zh: "仅 2 步"), color: .accent)
                     }
                 }
 
@@ -297,7 +189,7 @@ struct ShortcutsSettingsPane: View {
                     Text(L10n.text(
                         lang,
                         en: "Setup marked ready. On your first real Apple Pay tap, pick \"Always Allow\" if iOS asks permission.",
-                        vi: "Đã đánh dấu hoàn tất. Ở lần chạm Apple Pay đầu tiên, chọn \"Luôn cho phép\" nếu iOS hỏi quyền.",
+                        vi: "Đã đánh dấu sẵn sàng. Ở lần chạm Apple Pay đầu tiên, chọn \"Luôn cho phép\" nếu iOS hỏi quyền.",
                         zh: "已完成设置标记。首次真实刷 Apple Pay 时如系统询问，请选择“始终允许”。"
                     ))
                     .font(.appSecondary)
@@ -306,9 +198,9 @@ struct ShortcutsSettingsPane: View {
                 } else {
                     Text(L10n.text(
                         lang,
-                        en: "iOS keeps Wallet triggers private per device, so Apple Shortcuts asks you to pick the trigger once (~30 sec). Our interactive guide walks you through it.",
-                        vi: "iOS giữ bộ kích hoạt Ví riêng tư trên từng máy, nên Phím tắt Apple yêu cầu tự chọn 1 lần (~30 giây). Hướng dẫn tương tác sẽ chỉ từng bước rõ ràng.",
-                        zh: "出于隐私限制，Apple 要求每台设备在快捷指令中手动选择一次钱包触发器（约 30 秒）。跟随交互指南即可轻松完成。"
+                        en: "Logs every NFC tap automatically. Takes 2 quick steps in Apple Shortcuts.",
+                        vi: "Tự động ghi mỗi lần chạm thanh toán NFC. Chỉ mất 2 bước nhanh trong Phím tắt Apple.",
+                        zh: "每次 NFC 刷卡自动入账，只需在 Apple 快捷指令中完成 2 个简单步骤。"
                     ))
                     .font(.appSecondary)
                     .foregroundStyle(Color.textSecondary)
@@ -319,11 +211,9 @@ struct ShortcutsSettingsPane: View {
                     activeOnboardingGuide = .applePay
                 } label: {
                     Text(
-                        latest != nil
-                            ? L10n.text(lang, en: "Review Setup Guide", vi: "Xem lại hướng dẫn", zh: "查看设置指南")
-                            : (isCompleted
-                                ? L10n.text(lang, en: "Open Setup Guide", vi: "Mở hướng dẫn", zh: "打开设置指南")
-                                : L10n.text(lang, en: "Start 30-Second Setup", vi: "Bắt đầu cài (30 giây)", zh: "开始 30 秒设置"))
+                        (latest != nil || isCompleted)
+                            ? L10n.text(lang, en: "View Setup Steps", vi: "Xem các bước cài", zh: "查看设置步骤")
+                            : L10n.text(lang, en: "Set Up Apple Pay", vi: "Cài Apple Pay", zh: "设置 Apple Pay")
                     )
                 }
                 .pillButton(prominent: true)
@@ -333,7 +223,7 @@ struct ShortcutsSettingsPane: View {
         .padding(.vertical, 4)
     }
 
-    // MARK: - Section 1: Shortcut Install Rows & iCloud Links
+    // MARK: - Section 2: Shortcuts & Guides
 
     private func shortcutInstallRow(
         template: ShortcutTemplateID,
@@ -390,6 +280,122 @@ struct ShortcutsSettingsPane: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private func guidedSetupRow(_ guide: ShortcutGuideKind, lang: AppLanguage) -> some View {
+        let hasLive = latestTransaction(for: guide.transactionSource) != nil
+        let isCompleted = settings.isShortcutGuideCompleted(guide)
+
+        return Button {
+            activeOnboardingGuide = guide
+        } label: {
+            HStack(spacing: 12) {
+                SettingsIconTile(symbol: guideSymbol(guide), tint: guideTint(guide), size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(guideTitle(guide, lang: lang))
+                        .font(.appBodyMedium)
+                        .foregroundStyle(Color.textPrimary)
+                    Text(guideSummary(guide, lang: lang))
+                        .font(.appCaption)
+                        .foregroundStyle(Color.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                if hasLive {
+                    Tag(text: L10n.text(lang, en: "Active", vi: "Đang chạy", zh: "已生效"), color: .positive)
+                } else if isCompleted {
+                    Tag(text: L10n.text(lang, en: "Set up", vi: "Đã cài", zh: "已设置"), color: .info)
+                } else {
+                    Tag(text: L10n.text(lang, en: "~20 sec", vi: "~20 giây", zh: "约 20 秒"), color: .textSecondary)
+                }
+                CozyUIIcon(.chevronRight, size: 14, color: Color.textSecondary)
+            }
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.themedPlain)
+    }
+
+    // MARK: - Section 3: Advanced Disclosure Contents
+
+    @ViewBuilder
+    private func parserTesterContent(lang: AppLanguage) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    presetChip("Apple Pay") {
+                        sampleInput = "Apple Pay S$14.80 at YA KUN KAYA TOAST DBS Live Fresh"
+                    }
+                    presetChip("DBS Card") {
+                        sampleInput = "DBS Alert: A transaction of SGD 18.50 was made on your DBS Card at FAIRPRICE on 2026-11-23."
+                    }
+                    presetChip("PayNow") {
+                        sampleInput = "You have transferred SGD 32.00 via PayNow to KOPITIAM HAWKER."
+                    }
+                    presetChip("VN Bank") {
+                        sampleInput = "SD TK 190382910 -125,000 VND luc 09:15 tai HIGHLANDS COFFEE"
+                    }
+                    presetChip("Trust FX") {
+                        sampleInput = "0% FX fees! You've spent HKD 83.75 using Freedom credit card at PinDuoDuo HONG KONG HK on 25 Nov 2026 04:30SGT. You’ll receive estimated S$0.07 cashback*. Not you? Alert us via Trust app."
+                    }
+                }
+            }
+
+            TextEditor(text: $sampleInput)
+                .font(.appSecondary)
+                .frame(minHeight: 74)
+
+            Button {
+                Task { await testParse() }
+            } label: {
+                if isTesting {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.text(lang, en: "Testing…", vi: "Đang thử…", zh: "测试中…"))
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        CozyUIIcon(.play, size: 14, color: Color.onInk)
+                        Text(L10n.text(lang, en: "Test parser on this text", vi: "Thử đọc đoạn tin nhắn này", zh: "测试解析此文本"))
+                    }
+                }
+            }
+            .pillButton(prominent: true)
+
+            if let parsed = parsedPreview {
+                let curCode = parsed.currencyCode ?? settings.currency.rawValue
+                let origMinor = CurrencyCode.toStorageMinor(parsed.amountMajor, currencyCode: curCode)
+                let isForeign = curCode != settings.currency.rawValue
+                let resolved = AITransactionParser.resolvedAmountAndNote(
+                    for: parsed,
+                    targetCurrency: settings.currency,
+                    language: lang
+                )
+                HStack(spacing: 12) {
+                    CategoryBadge(category: parsed.category, size: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(parsed.name).font(.appBodyMedium)
+                        Text("\(parsed.category.title(in: lang)) · \(parsed.type.title(in: lang)) · \(parsed.parsedByAI ? "AI" : "Offline")")
+                            .font(.appCaption)
+                            .foregroundStyle(Color.textSecondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if isForeign {
+                            Text(MoneyFormat.format(minor: resolved.amountMinor, currency: settings.currency, language: lang))
+                                .font(.appAmount)
+                            Text(MoneyFormat.format(minor: origMinor, currencyCode: curCode, language: lang))
+                                .font(.appCaption)
+                                .monospacedDigit()
+                                .foregroundStyle(Color.textSecondary)
+                        } else {
+                            Text(MoneyFormat.format(minor: origMinor, currencyCode: curCode, language: lang))
+                                .font(.appAmount)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder
@@ -456,46 +462,6 @@ struct ShortcutsSettingsPane: View {
         }
     }
 
-    // MARK: - Section 2: Guided Automation Rows
-
-    private func guidedSetupRow(_ guide: ShortcutGuideKind, lang: AppLanguage) -> some View {
-        let hasLive = latestTransaction(for: guide.transactionSource) != nil
-        let isCompleted = settings.isShortcutGuideCompleted(guide)
-
-        return Button {
-            activeOnboardingGuide = guide
-        } label: {
-            HStack(spacing: 12) {
-                SettingsIconTile(symbol: guideSymbol(guide), tint: guideTint(guide), size: 32)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(guideTitle(guide, lang: lang))
-                        .font(.appBodyMedium)
-                        .foregroundStyle(Color.textPrimary)
-                    Text(guideSummary(guide, lang: lang))
-                        .font(.appCaption)
-                        .foregroundStyle(Color.textSecondary)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 6)
-                if hasLive {
-                    Tag(text: L10n.text(lang, en: "Active", vi: "Đang chạy", zh: "已生效"), color: .positive)
-                } else if isCompleted {
-                    Tag(text: L10n.text(lang, en: "Set up", vi: "Đã cài", zh: "已设置"), color: .info)
-                } else {
-                    Tag(
-                        text: guide == .applePay
-                            ? L10n.text(lang, en: "~30 sec", vi: "~30 giây", zh: "约 30 秒")
-                            : L10n.text(lang, en: "~20 sec", vi: "~20 giây", zh: "约 20 秒"),
-                        color: .textSecondary
-                    )
-                }
-                CozyUIIcon(.chevronRight, size: 14, color: Color.textSecondary)
-            }
-            .padding(.vertical, 3)
-        }
-        .buttonStyle(.themedPlain)
-    }
-
     // MARK: - Helpers
 
     private func bundledShortcutURL(named resourceName: String) -> URL? {
@@ -514,18 +480,6 @@ struct ShortcutsSettingsPane: View {
         formatter.locale = lang.locale
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: date, relativeTo: Date())
-    }
-
-    private func openShortcutsAutomations() {
-        #if os(macOS)
-        if let url = URL(string: "shortcuts://") {
-            openURL(url)
-        }
-        #else
-        if let url = URL(string: "shortcuts://create-automation") {
-            openURL(url)
-        }
-        #endif
     }
 
     private func syncLinkDrafts() {
@@ -589,9 +543,9 @@ struct ShortcutsSettingsPane: View {
 
     private func guideTitle(_ guide: ShortcutGuideKind, lang: AppLanguage) -> String {
         switch guide {
-        case .applePay: return L10n.text(lang, en: "Apple Pay (Zero-touch)", vi: "Apple Pay (Hoàn toàn tự động)", zh: "Apple Pay（全自动）")
-        case .bankEmail: return L10n.text(lang, en: "DBS / OCBC / UOB / Trust Emails", vi: "Email DBS / OCBC / UOB / Trust", zh: "DBS / OCBC / UOB / Trust 邮件")
-        case .bankSMS: return L10n.text(lang, en: "Bank SMS & PayNow", vi: "Tin nhắn SMS ngân hàng & PayNow", zh: "银行短信与 PayNow")
+        case .applePay: return L10n.text(lang, en: "Apple Pay", vi: "Apple Pay", zh: "Apple Pay")
+        case .bankEmail: return L10n.text(lang, en: "Bank Emails (DBS / OCBC / UOB / Trust)", vi: "Email Ngân hàng (DBS / OCBC / UOB / Trust)", zh: "银行邮件（DBS / OCBC / UOB / Trust）")
+        case .bankSMS: return L10n.text(lang, en: "Bank SMS & PayNow", vi: "Tin nhắn SMS & PayNow", zh: "银行短信与 PayNow")
         }
     }
 
@@ -600,9 +554,9 @@ struct ShortcutsSettingsPane: View {
         case .applePay:
             return L10n.text(lang, en: "Transaction trigger → Log Apple Pay Transaction", vi: "Kích hoạt Giao dịch → Log Apple Pay Transaction", zh: "交易触发器 → Log Apple Pay Transaction")
         case .bankEmail:
-            return L10n.text(lang, en: "Email trigger → Auto-Log to Tally (1 action)", vi: "Kích hoạt Email → Auto-Log to Tally (1 tác vụ)", zh: "邮件触发器 → Auto-Log to Tally（1 步）")
+            return L10n.text(lang, en: "Email trigger → Auto-Log to Tally", vi: "Kích hoạt Email → Auto-Log to Tally", zh: "邮件触发器 → Auto-Log to Tally")
         case .bankSMS:
-            return L10n.text(lang, en: "Message trigger → Auto-Log to Tally (1 action)", vi: "Kích hoạt Tin nhắn → Auto-Log to Tally (1 tác vụ)", zh: "短信触发器 → Auto-Log to Tally（1 步）")
+            return L10n.text(lang, en: "Message trigger → Auto-Log to Tally", vi: "Kích hoạt Tin nhắn → Auto-Log to Tally", zh: "短信触发器 → Auto-Log to Tally")
         }
     }
 

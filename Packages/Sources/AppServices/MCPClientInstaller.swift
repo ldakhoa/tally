@@ -1,6 +1,8 @@
 #if os(macOS)
+import Darwin
 import Foundation
 import MCPKit
+import Security
 
 public struct DetectedMCPClient: Identifiable, Equatable, Sendable {
     public let kind: MCPClientKind
@@ -37,6 +39,10 @@ public struct MCPBatchInstallResult: Equatable, Sendable {
 /// 1-tap detector and config writer for Mac AI assistants (Claude Code, Codex, Claude Desktop,
 /// Antigravity, Cursor). Never touches other entries, comments, or sibling keys.
 public enum MCPClientInstaller {
+    public static var canManageDesktopFiles: Bool {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        return (SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, nil) as? Bool) != true
+    }
     public static let serverName = "tally"
 
     public static func configURL(
@@ -139,8 +145,7 @@ public enum MCPClientInstaller {
                 kind: kind
             )
         }
-        let defaultPerms: Int = (kind == .claudeCode || kind == .codex) ? 0o600 : 0o644
-        try writeAtomicallyPreservingPermissions(data: updatedData, to: url, defaultPermissions: defaultPerms)
+        try writePrivateConfig(updatedData, to: url)
     }
 
     public static func connectAllInstalled(
@@ -180,23 +185,26 @@ public enum MCPClientInstaller {
         } else {
             updatedData = try MCPClientConfig.removeJSONConfig(data, serverName: serverName)
         }
-        let defaultPerms: Int = (kind == .claudeCode || kind == .codex) ? 0o600 : 0o644
-        try writeAtomicallyPreservingPermissions(data: updatedData, to: url, defaultPermissions: defaultPerms)
+        try writePrivateConfig(updatedData, to: url)
     }
 
-    private static func writeAtomicallyPreservingPermissions(
-        data: Data,
-        to url: URL,
-        defaultPermissions: Int
-    ) throws {
+    private static func writePrivateConfig(_ data: Data, to url: URL) throws {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         if !fm.fileExists(atPath: dir.path) {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        let existingPerms = (try? fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
-        try data.write(to: url, options: .atomic)
-        try fm.setAttributes([.posixPermissions: existingPerms ?? defaultPermissions], ofItemAtPath: url.path)
+        let temporary = dir.appendingPathComponent(".tally-\(UUID().uuidString)")
+        let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(S_IRUSR | S_IWUSR))
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { try? fm.removeItem(at: temporary) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        try file.close()
+        guard Darwin.rename(temporary.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     private static func binaryExists(_ name: String, homeDirectory: URL) -> Bool {
@@ -211,12 +219,15 @@ public enum MCPClientInstaller {
 }
 
 public enum MCPCloudDeployError: LocalizedError, Sendable {
+    case sandboxed
     case scriptNotFound
     case deployFailed(String)
     case invalidOutput
 
     public var errorDescription: String? {
         switch self {
+        case .sandboxed:
+            return "Use the manual Worker setup for this build of Tally."
         case .scriptNotFound:
             return "Could not find tools/deploy-mcp in the Tally source folder."
         case .deployFailed(let detail):
@@ -264,6 +275,7 @@ public enum MCPCloudDeployer {
         repoRoot: URL,
         onProgress: @escaping @MainActor (String) -> Void
     ) async throws -> MCPPairingPayload {
+        guard MCPClientInstaller.canManageDesktopFiles else { throw MCPCloudDeployError.sandboxed }
         let script = repoRoot.appendingPathComponent("tools/deploy-mcp")
         guard FileManager.default.isExecutableFile(atPath: script.path) else {
             throw MCPCloudDeployError.scriptNotFound

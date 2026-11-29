@@ -38,7 +38,8 @@ struct TallyApp: App {
     @State private var remoteMCP = RemoteMCPSync()
     @State private var exchangeRates = ExchangeRateService.shared
     @State private var router = TabRouter()
-    @State private var pendingMCPPairing: MCPPairingPayload?
+    @State private var pendingMCPPairing: MCPDeviceInvitation?
+    @State private var pendingTransaction: ParsedTransactionDraft?
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -86,10 +87,17 @@ struct TallyApp: App {
                         Task { await exchangeRates.refreshIfStale() }
                     }
                 }
-                .onChange(of: settings.hideSalary) { _, _ in
-                    if settings.isCloudMCPConfigured {
-                        Task { await remoteMCP.pushConfig(settings: settings) }
-                    }
+                .onChange(of: store.ledgerID) { _, _ in
+                    pendingMCPPairing = nil
+                    pendingTransaction = nil
+                    settings.isShowingQuickAdd = false
+                    settings.isShowingAskTally = false
+                    assistant.startNewChat()
+                    remoteMCP.resetStateOnDisconnect()
+                    #if os(macOS)
+                    settings.mcpServerEnabled = false
+                    mcpServer.stop()
+                    #endif
                 }
                 // Day rollover while the app stays open (e.g. left running past midnight):
                 // `reload()` notices the new day and books plan payments that just fell due.
@@ -97,10 +105,16 @@ struct TallyApp: App {
                     store.reload()
                 }
                 .onOpenURL { url in
-                    Task { await handleDeepLink(url) }
+                    handleDeepLink(url)
                 }
                 .sheet(item: $pendingMCPPairing) { payload in
                     MCPPairingConfirmationSheet(payload: payload)
+                }
+                .sheet(isPresented: Binding(
+                    get: { pendingTransaction != nil },
+                    set: { if !$0 { pendingTransaction = nil } }
+                )) {
+                    if let pendingTransaction { TransactionEditorSheet(draft: pendingTransaction) }
                 }
         }
         #if os(macOS)
@@ -127,95 +141,12 @@ struct TallyApp: App {
         #endif
     }()
 
-    /// Fallback URL scheme for Apple Shortcuts or Share Sheets:
-    /// `tally://log?text=TK+1903+-125000+VND+tai+Highlands&source=bankEmail`
-    /// or `tally://log?amount=18.50&merchant=FairPrice&source=applePay`
-    private func handleDeepLink(_ url: URL) async {
-        guard url.scheme?.lowercased() == "tally" else { return }
-        if let pairing = MCPSetupLink.parsePairingDeepLink(url) {
+    private func handleDeepLink(_ url: URL) {
+        guard pendingMCPPairing == nil, pendingTransaction == nil else { return }
+        if let pairing = MCPSetupLink.parseDeviceInvitation(url.absoluteString) {
             pendingMCPPairing = pairing
-            return
-        }
-        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let query = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).compactMap { item in
-            item.value.map { (item.name.lowercased(), $0) }
-        })
-
-        let source = query["source"].flatMap(TransactionSource.init(rawValue:)) ?? .shortcut
-
-        if let amountStr = query["amount"],
-           let parsedAmount = ApplePayInputParser.parseFormattedAmount(
-               amountStr,
-               explicitCurrency: query["currency"],
-               defaultCurrency: settings.currency
-           ) {
-            let merchant = query["merchant"] ?? query["name"] ?? "Transaction"
-            let type = query["type"].flatMap(TransactionType.init(rawValue:)) ?? .expense
-            let category = query["category"].flatMap(CategoryID.init(rawValue:))
-                ?? LocalTransactionParser.inferCategory(text: merchant, type: type)
-            let statedCode = parsedAmount.currencyCode
-            if statedCode != settings.currency.rawValue {
-                await exchangeRates.refreshIfStale()
-            }
-            let resolved = AITransactionParser.resolvedAmountAndNote(
-                for: ParsedTransactionDraft(
-                    name: merchant,
-                    amountMajor: parsedAmount.amountMajor,
-                    currencyCode: statedCode,
-                    type: type,
-                    category: category,
-                    note: query["note"] ?? query["card"] ?? ""
-                ),
-                targetCurrency: settings.currency,
-                language: settings.language
-            )
-            BudgetStore.ingestFromShortcut(
-                name: merchant,
-                amountMajor: settings.currency.toMajor(max(1, resolved.amountMinor)),
-                type: type,
-                category: category,
-                note: resolved.note,
-                source: source,
-                originalAmountMinor: resolved.originalAmountMinor,
-                originalCurrencyCode: resolved.originalCurrencyCode,
-                exchangeRate: resolved.exchangeRate,
-                needsReviewOverride: resolved.usedFallbackUnavailableRate ? true : nil
-            )
-            return
-        }
-
-        if let rawText = query["text"], !rawText.isEmpty {
-            let client = settings.autoParseWithAI ? settings.makeAIClient() : nil
-            if let parsed = await AITransactionParser.parse(
-                text: rawText,
-                source: source,
-                defaultCurrency: settings.currency,
-                language: settings.language,
-                client: client
-            ) {
-                if let parsedCode = parsed.currencyCode, parsedCode != settings.currency.rawValue {
-                    await exchangeRates.refreshIfStale()
-                }
-                let resolved = AITransactionParser.resolvedAmountAndNote(
-                    for: parsed,
-                    targetCurrency: settings.currency,
-                    language: settings.language
-                )
-                BudgetStore.ingestFromShortcut(
-                    name: parsed.name,
-                    amountMajor: settings.currency.toMajor(max(1, resolved.amountMinor)),
-                    type: parsed.type,
-                    category: parsed.category,
-                    dayKey: parsed.dayKey,
-                    note: resolved.note,
-                    source: source,
-                    rawSourceText: rawText,
-                    originalAmountMinor: resolved.originalAmountMinor,
-                    originalCurrencyCode: resolved.originalCurrencyCode,
-                    exchangeRate: resolved.exchangeRate,
-                    needsReviewOverride: resolved.usedFallbackUnavailableRate ? true : nil
-                )
-            }
+        } else {
+            pendingTransaction = TransactionLink.draft(from: url, currency: settings.currency)
         }
     }
 }

@@ -58,7 +58,7 @@ public struct URLSessionInboxTransport: InboxHTTPTransport {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: AuthenticatedWorkerTransport(), delegateQueue: nil)
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, Int) {
@@ -86,11 +86,13 @@ public struct EmailInboxClient: Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw EmailInboxError.invalidURL }
         let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        guard let url = URL(string: withScheme),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "https" || scheme == "http"),
-              url.host?.isEmpty == false
+        guard var components = URLComponents(string: withScheme),
+              components.scheme?.lowercased() == "https", components.host?.isEmpty == false,
+              components.user == nil, components.password == nil, components.query == nil,
+              components.fragment == nil
         else { throw EmailInboxError.invalidURL }
+        while components.path.hasSuffix("/") { components.path.removeLast() }
+        guard let url = components.url else { throw EmailInboxError.invalidURL }
         return url
     }
 

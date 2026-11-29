@@ -73,13 +73,19 @@ public enum TallyMCPTools {
         return nil
     }
 
-    /// The host handed to the server: every request reads the current settings and store.
+    /// Existing server sessions remain scoped to the ledger selected when the listener starts.
     public static func host(settings: AppSettings, store: BudgetStore) -> MCPToolHost {
-        MCPToolHost(
+        let ledgerID = store.ledgerID
+        return MCPToolHost(
             info: { await MainActor.run { serverInfo(settings: settings) } },
             tools: { await MainActor.run { tools(allowsChanges: settings.mcpAllowsChanges) } },
             call: { name, arguments in
-                await MainActor.run { call(name: name, arguments: arguments, settings: settings, store: store) }
+                await MainActor.run {
+                    guard store.ledgerID == ledgerID else {
+                        return MCPToolResult(text: "The active ledger changed. Reconnect to Tally.", isError: true)
+                    }
+                    return call(name: name, arguments: arguments, settings: settings, store: store)
+                }
             }
         )
     }

@@ -30,9 +30,9 @@ Tally follows the same layered modular architecture as Onsite: all business logi
 
 ## Household Sync (iPhone, iPad & Mac + Husband & Wife on Separate Apple IDs)
 
-- All platforms share bundle ID `com.ldakhoa.tally` and CloudKit container `iCloud.com.ldakhoa.tally` (`Tally-iOS.entitlements` and `Tally-macOS.entitlements`), so your own iPhone, iPad, and Mac sync automatically via `privateCloudDatabase` zone `TallyHousehold` (plus iCloud Keychain for API keys).
+- All platforms share bundle ID `com.ldakhoa.tally` and CloudKit container `iCloud.com.ldakhoa.tally` (`Tally-iOS.entitlements` and `Tally-macOS.entitlements`), and sync after opt-in via `privateCloudDatabase` zone `TallyHousehold` (plus iCloud Keychain for API keys).
 - Inviting a partner creates a zone-wide `CKShare(recordZoneID:)` and opens Apple's native sharing sheet (`UICloudSharingController` on iOS/iPadOS, `NSSharingService(named: .cloudSharing)` on macOS).
-- When the partner opens the iCloud link on iPhone, iPad, or Mac, the platform delegate accepts the share via `CloudSync.acceptShareWhenReady(_:)`, switches `cloudZoneRole` to `.sharedParticipant`, and runs `CKSyncEngine` against `sharedCloudDatabase` for read/write sync.
+- When the partner opens the iCloud link on iPhone, iPad, or Mac, the platform delegate accepts the share via `CloudSync.acceptShareWhenReady(_:)`, opens a local ledger scoped to the share and Apple Account, and runs `CKSyncEngine` against `sharedCloudDatabase` for read/write sync.
 - Conflicts resolve deterministically via `SyncMerge` (Last-Write-Wins on `updatedAt` with soft-delete tombstones). Plan payments (`"<planID>#<index>"`) instead carry a `PlanPaymentState` with two components merged independently: the latest explicit user operation (LWW, always decides when present) and the automatic schedule state (ordered by the plan revision it was derived from, then booked over withdrawn). Every merge is a join (commutative, associative, idempotent).
 - Zone loss (`CloudSyncPolicy`): a zone deleted, purged or reset (encrypted data) pauses sync instead of deleting local data or re-uploading: pending changes and cached system fields are dropped, the iCloud toggle turns off and the settings pane explains how to resume. Only a missing zone that never held this record, on the owner's device, is recreated automatically.
 
@@ -41,12 +41,12 @@ Tally follows the same layered modular architecture as Onsite: all business logi
 Other assistants (Claude iOS/Web/Desktop, ChatGPT, Muse, Claude Code, Codex, Antigravity, Cursor) can work with the household's data through Tally's MCP integration in **Settings → MCP & AI Assistants**.
 
 - **Always-on Cloud MCP (`tools/mcp-server` on Cloudflare Workers):**
-  - Deployed in 1 tap from the Mac app (or `tools/deploy-mcp`) into a private SQLite Durable Object (`TallyVault`). Credentials (`url`, `syncSecret`, `accessToken`) live in iCloud Keychain (`KeychainStore.CloudMCPCredentials`), so the user's iPhone & iPad connect automatically; partner devices or instant pairing use QR scan / `tally://mcp?...` AirDrop links.
+  - Deployed in 1 tap from the Mac app (or `tools/deploy-mcp`) into a private SQLite Durable Object (`TallyVault`). Owner credentials are stored in Keychain. Devices approve each Worker and ledger pairing locally. A QR code or `tally://mcp?...` link carries a five-minute single-use invitation. Redemption issues an expiring, sync-only credential stored on the paired device.
   - `RemoteMCPSync` (`AppServices`) syncs local & iCloud changes to the Worker on launch, foreground, and 2 seconds after store edits, and pulls assistant-made changes via `sinceRevision` into `BudgetStore` with `notifyCloud: true` so they sync through `CKSyncEngine` to all household devices.
-  - Supports `POST /mcp` (Bearer token or OAuth 2.1 + PKCE S256 + RFC 7591 Dynamic Client Registration using 6-digit pairing codes) and `POST /u/<token>/mcp` (1-URL zero-header connector for Claude, ChatGPT, Muse, and Antigravity).
-  - Mirrors Tally's deterministic adviser & action tools, currency/FX table, timezone day key, salary hiding (`locked (salary hidden)`), and `Allow changes` gate (`tools/mcp-server/src/`).
+  - Supports `POST /mcp` with bearer authentication or OAuth 2.1 with PKCE S256, Dynamic Client Registration, short-lived pairing codes, and expiring access tokens.
+  - Mirrors Tally's deterministic adviser & action tools, currency/FX table, timezone day key, a salary lock on external cloud reads, and `Allow changes` gate (`tools/mcp-server/src/`).
 - **1-Tap Mac Client Setup (`MCPClientInstaller`):**
-  - Automatically detects and configures Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), Claude Desktop (`claude_desktop_config.json` via `mcp-remote`), Antigravity (`~/.gemini/config/mcp_config.json`), and Cursor (`~/.cursor/mcp.json`) while preserving unrelated entries and file permissions.
+  - In a local developer build, detects and configures Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), Claude Desktop (`claude_desktop_config.json` via `mcp-remote`), Antigravity (`~/.gemini/config/mcp_config.json`), and Cursor (`~/.cursor/mcp.json`) while preserving unrelated entries and writing credential-bearing files with owner-only permissions.
 - **Local Mac Fallback (`MCPServer`):**
   - `MCPServer` (`AppServices`) can also run inside the Mac app with `NWListener` on `127.0.0.1:47821` (local Keychain token only), exposing the live `BudgetStore` through `ExternalToolCatalog` and `AssistantService.execute`.
 

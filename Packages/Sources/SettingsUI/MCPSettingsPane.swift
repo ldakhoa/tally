@@ -1,4 +1,5 @@
 import AppServices
+import BudgetKit
 import DesignSystem
 import MCPKit
 import SwiftUI
@@ -38,6 +39,14 @@ struct MCPSettingsPane: View {
     #endif
 
     @State private var showingQRCode = false
+    @State private var pairingDeepLink: URL?
+    @State private var pendingPairing: MCPDeviceInvitation?
+    @State private var scannedInvitation: MCPDeviceInvitation?
+    @State private var isCreatingInvite = false
+    @State private var inviteError: String?
+    @State private var isDisconnecting = false
+    @State private var disconnectError: String?
+    @State private var confirmingStoredConnection = false
     @State private var showingQRScanner = false
     @State private var showingOAuthSection = false
     @State private var showingAdvanced = false
@@ -71,10 +80,10 @@ struct MCPSettingsPane: View {
     }
 
     private var activeEndpoint: MCPEndpointConfig? {
-        if let base = cloudBaseURL, let token = cloudCreds?.accessToken {
+        if !settings.cloudMCPNeedsApproval, let base = cloudBaseURL, let token = cloudCreds?.accessToken, !token.isEmpty {
             return MCPEndpointConfig(
                 url: MCPSetupLink.mcpURL(baseURL: base),
-                quickURL: MCPSetupLink.quickConnectorURL(baseURL: base, token: token),
+                quickURL: MCPSetupLink.mcpURL(baseURL: base),
                 token: token
             )
         }
@@ -94,15 +103,6 @@ struct MCPSettingsPane: View {
         return nil
     }
 
-    private var pairingDeepLink: URL? {
-        guard let base = cloudBaseURL, let creds = cloudCreds else { return nil }
-        return MCPSetupLink.pairingDeepLink(
-            baseURL: base,
-            syncSecret: creds.syncSecret,
-            accessToken: creds.accessToken
-        )
-    }
-
     var body: some View {
         @Bindable var settings = settings
         let lang = settings.language
@@ -111,12 +111,12 @@ struct MCPSettingsPane: View {
             heroSection(lang: lang)
 
             #if os(macOS)
-            if let endpoint = activeEndpoint {
+            if MCPClientInstaller.canManageDesktopFiles, let endpoint = activeEndpoint {
                 macClientsSection(endpoint: endpoint, lang: lang)
             }
             #endif
 
-            if let endpoint = activeEndpoint, settings.isCloudMCPConfigured {
+            if let endpoint = activeEndpoint, let creds = cloudCreds, !creds.isPairedDevice, !settings.cloudMCPNeedsApproval {
                 mobileAndWebConnectorsSection(endpoint: endpoint, lang: lang)
                 pairDeviceSection(lang: lang)
             }
@@ -145,7 +145,11 @@ struct MCPSettingsPane: View {
                 Task { await remoteMCP.pushConfig(settings: settings) }
             }
         }
-        .sheet(isPresented: $showingQRCode) {
+        .sheet(item: $pendingPairing) { invitation in
+            MCPPairingConfirmationSheet(payload: invitation)
+                .onDisappear { refreshState() }
+        }
+        .sheet(isPresented: $showingQRCode, onDismiss: { pairingDeepLink = nil }) {
             if let url = pairingDeepLink {
                 MCPQRCodeSheet(
                     pairingURL: url,
@@ -155,9 +159,12 @@ struct MCPSettingsPane: View {
             }
         }
         #if os(iOS)
-        .sheet(isPresented: $showingQRScanner) {
-            MCPQRScannerSheet(language: lang) { payload in
-                Task { await applyPairingPayload(payload) }
+        .sheet(isPresented: $showingQRScanner, onDismiss: {
+            pendingPairing = scannedInvitation
+            scannedInvitation = nil
+        }) {
+            MCPQRScannerSheet(language: lang) { invitation in
+                scannedInvitation = invitation
             }
         }
         #endif
@@ -193,13 +200,19 @@ struct MCPSettingsPane: View {
             titleVisibility: .visible
         ) {
             Button(L10n.text(lang, en: "Disconnect", vi: "Ngắt kết nối", zh: "断开连接"), role: .destructive) {
-                settings.disconnectCloudMCP()
-                remoteMCP.resetStateOnDisconnect()
-                manualURLDraft = ""
-                manualSyncDraft = ""
-                manualTokenDraft = ""
-                refreshState()
+                Task { await disconnectCloud() }
             }
+        }
+        .confirmationDialog(
+            L10n.text(lang, en: "Sync this ledger to the saved server?", vi: "Đồng bộ sổ này tới máy chủ đã lưu?", zh: "将此账本同步到已保存的服务器？"),
+            isPresented: $confirmingStoredConnection,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.text(lang, en: "Connect & Sync", vi: "Kết nối và đồng bộ", zh: "连接并同步")) {
+                Task { await approveStoredConnection() }
+            }
+        } message: {
+            Text(settings.cloudMCPURL)
         }
     }
 
@@ -223,7 +236,13 @@ struct MCPSettingsPane: View {
             }
             .padding(.vertical, 4)
 
-            if settings.isCloudMCPConfigured {
+            if settings.cloudMCPNeedsApproval {
+                Button(L10n.text(lang, en: "Review saved Cloud MCP connection", vi: "Xem lại kết nối Cloud MCP đã lưu", zh: "检查已保存的云端 MCP 连接")) {
+                    confirmingStoredConnection = true
+                }
+                .pillButton(prominent: true)
+                if let pasteFeedback { Text(pasteFeedback).foregroundStyle(Color.negative) }
+            } else if settings.isCloudMCPConfigured {
                 Toggle(L10n.text(lang, en: "Cloud MCP (24/7)", vi: "Cloud MCP (24/7)", zh: "云端 MCP（全天候）"), isOn: $settings.cloudMCPEnabled)
 
                 HStack {
@@ -284,6 +303,7 @@ struct MCPSettingsPane: View {
                 }
             } else {
                 #if os(macOS)
+                if MCPClientInstaller.canManageDesktopFiles {
                 Button {
                     Task { await runOneTapMacDeploy(lang: lang) }
                 } label: {
@@ -303,6 +323,7 @@ struct MCPSettingsPane: View {
                 }
                 .blockButton(prominent: true)
                 .disabled(isDeploying)
+                }
 
                 HStack(spacing: 10) {
                     Button {
@@ -464,26 +485,6 @@ struct MCPSettingsPane: View {
     @ViewBuilder
     private func mobileAndWebConnectorsSection(endpoint: MCPEndpointConfig, lang: AppLanguage) -> some View {
         Section {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.text(lang, en: "1-URL Quick Connector", vi: "Liên kết kết nối nhanh (1 URL)", zh: "单链接快速连接器"))
-                            .font(.appHeading)
-                        Text(L10n.text(lang, en: "Works in Claude iOS/Web, ChatGPT, and Muse without extra headers", vi: "Dùng cho Claude iOS/Web, ChatGPT và Muse, không cần điền header", zh: "适用于 Claude iOS/Web、ChatGPT 和 Muse，无需手动配置请求头"))
-                            .font(.appCaption)
-                            .foregroundStyle(Color.textSecondary)
-                    }
-                    Spacer()
-                    copyButton(id: "quick-url", text: endpoint.quickURL, lang: lang)
-                }
-
-                Text(endpoint.quickURL.replacingOccurrences(of: endpoint.token, with: MCPClientSetup.masked(endpoint.token)))
-                    .font(.appCaption.monospaced())
-                    .foregroundStyle(Color.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.vertical, 4)
-
             quickAppRow(
                 id: "claude-web",
                 title: L10n.text(lang, en: "Claude (iPhone, Web & Desktop)", vi: "Claude (iPhone, Web & Desktop)", zh: "Claude（iPhone、网页与桌面端）"),
@@ -493,7 +494,7 @@ struct MCPSettingsPane: View {
                     : L10n.text(lang, en: "Copy & Open", vi: "Chép & Mở", zh: "拷贝并打开"),
                 lang: lang
             ) {
-                copyAndMark("claude-web", text: endpoint.quickURL)
+                copyAndMark("claude-web", text: endpoint.url)
                 if let target = URL(string: "https://claude.ai/settings/connectors") {
                     openURL(target)
                 }
@@ -508,7 +509,7 @@ struct MCPSettingsPane: View {
                     : L10n.text(lang, en: "Copy & Open", vi: "Chép & Mở", zh: "拷贝并打开"),
                 lang: lang
             ) {
-                copyAndMark("chatgpt-web", text: endpoint.quickURL)
+                copyAndMark("chatgpt-web", text: endpoint.url)
                 if let target = URL(string: "https://chatgpt.com/#settings/Connectors") {
                     openURL(target)
                 }
@@ -517,13 +518,13 @@ struct MCPSettingsPane: View {
             quickAppRow(
                 id: "muse-copy",
                 title: "Muse",
-                subtitle: L10n.text(lang, en: "Paste into Muse's MCP Connector URL (or use clean URL + 6-digit code below)", vi: "Dán vào cài đặt MCP của Muse (hoặc dùng URL gọn + mã 6 số bên dưới)", zh: "粘贴到 Muse 的 MCP 连接器地址（或使用下方标准 URL 与 6 位配对码）"),
+                subtitle: L10n.text(lang, en: "Paste the server URL and sign in with the pairing code", vi: "Dán vào cài đặt MCP của Muse (hoặc dùng URL gọn + mã 6 số bên dưới)", zh: "粘贴到 Muse 的 MCP 连接器地址（或使用下方标准 URL 与 6 位配对码）"),
                 buttonLabel: copiedID == "muse-copy"
                     ? L10n.text(lang, en: "Copied!", vi: "Đã chép!", zh: "已拷贝！")
                     : L10n.text(lang, en: "Copy Link", vi: "Chép liên kết", zh: "拷贝链接"),
                 lang: lang
             ) {
-                copyAndMark("muse-copy", text: endpoint.quickURL)
+                copyAndMark("muse-copy", text: endpoint.url)
             }
 
             DisclosureGroup(isExpanded: $showingOAuthSection) {
@@ -594,36 +595,16 @@ struct MCPSettingsPane: View {
     @ViewBuilder
     private func pairDeviceSection(lang: AppLanguage) -> some View {
         Section {
-            HStack(spacing: 10) {
-                Button {
-                    showingQRCode = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "qrcode")
-                        Text(L10n.text(lang, en: "Show Setup QR Code", vi: "Hiện mã QR thiết lập", zh: "显示设置二维码"))
-                    }
-                }
-                .pillButton(prominent: true)
-
-                if let pairingDeepLink {
-                    ShareLink(item: pairingDeepLink) {
-                        HStack(spacing: 6) {
-                            CozyUIIcon(.exportBox, size: 14, color: Color.textPrimary)
-                            Text(L10n.text(lang, en: "Share Setup Link", vi: "Chia sẻ liên kết", zh: "分享设置链接"))
-                        }
-                    }
-                    .pillButton()
-                }
+            Button {
+                Task { await createDeviceInvitation() }
+            } label: {
+                Label(L10n.text(lang, en: "Create one-time device invitation", vi: "Tạo lời mời thiết bị dùng một lần", zh: "创建一次性设备邀请"), systemImage: "qrcode")
             }
-        } header: {
-            formSectionHeader(L10n.text(lang, en: "Pair iPhone or Partner", vi: "Ghép nối iPhone hoặc Vợ/Chồng", zh: "配对 iPhone 或伴侣设备"))
+            .pillButton(prominent: true)
+            .disabled(isCreatingInvite)
+            if let inviteError { Text(inviteError).foregroundStyle(Color.negative) }
         } footer: {
-            formSectionFooter(L10n.text(
-                lang,
-                en: "Your own iPhone & iPad receive credentials automatically via iCloud Keychain. Use the QR code or Share Link for a partner's Apple ID or instant pairing.",
-                vi: "iPhone & iPad cùng Apple ID sẽ tự nhận cấu hình qua iCloud Keychain. Dùng mã QR hoặc Chia sẻ cho máy khác Apple ID.",
-                zh: "同一 Apple ID 的 iPhone 和 iPad 会通过 iCloud 钥匙串自动获取配置。可使用二维码或分享链接为伴侣设备快速配对。"
-            ))
+            formSectionFooter(L10n.text(lang, en: "An invitation expires in five minutes and can be used once. It gives the recipient access to sync this household’s ledger.", vi: "Lời mời hết hạn sau năm phút, chỉ dùng một lần và cho phép người nhận đồng bộ sổ gia đình này.", zh: "邀请在五分钟后过期且只能使用一次，可授予收件人同步此家庭账本的权限。"))
         }
     }
 
@@ -669,6 +650,7 @@ struct MCPSettingsPane: View {
                 isExpanded: $showingAdvanced
             ) {
                 if settings.isCloudMCPConfigured, let creds = cloudCreds {
+                    if !creds.isPairedDevice {
                     HStack {
                         Text(L10n.text(lang, en: "Cloud access token", vi: "Mã truy cập Cloud", zh: "云端访问令牌"))
                         Spacer()
@@ -683,10 +665,13 @@ struct MCPSettingsPane: View {
                     }
                     .pillButton()
 
+                    }
                     Button(L10n.text(lang, en: "Disconnect Cloud MCP…", vi: "Ngắt kết nối Cloud MCP…", zh: "断开 Cloud MCP…"), role: .destructive) {
                         confirmingDisconnectCloud = true
                     }
                     .pillButton()
+                    .disabled(isDisconnecting)
+                    if let disconnectError { Text(disconnectError).foregroundStyle(Color.negative) }
                 }
 
                 #if os(macOS)
@@ -748,6 +733,10 @@ struct MCPSettingsPane: View {
                         .autocorrectionDisabled()
                         .tallyField()
 
+                    Text(L10n.text(lang, en: "This uploads the current ledger to the server above. Use a Worker you or your household controls.", vi: "Thao tác này tải sổ hiện tại lên máy chủ ở trên. Chỉ dùng Worker do bạn hoặc gia đình quản lý.", zh: "此操作将当前账本上传到上方服务器。请使用由您或您的家庭控制的 Worker。"))
+                        .font(.appCaption)
+                        .foregroundStyle(Color.textSecondary)
+
                     Button {
                         Task { await saveManualCloud(lang: lang) }
                     } label: {
@@ -757,7 +746,7 @@ struct MCPSettingsPane: View {
                                 Text(L10n.text(lang, en: "Testing…", vi: "Đang kiểm tra…", zh: "测试中…"))
                             }
                         } else {
-                            Text(L10n.text(lang, en: "Save & Test Connection", vi: "Lưu & kiểm tra kết nối", zh: "保存并测试连接"))
+                            Text(L10n.text(lang, en: "Connect & Sync", vi: "Kết nối và đồng bộ", zh: "连接并同步"))
                         }
                     }
                     .pillButton(prominent: true)
@@ -795,7 +784,7 @@ struct MCPSettingsPane: View {
         #if os(macOS)
         server.apply(settings: settings, store: store)
         localToken = settings.mcpServerEnabled ? KeychainStore.readMCPToken() : nil
-        if let endpoint = activeEndpoint {
+        if MCPClientInstaller.canManageDesktopFiles, let endpoint = activeEndpoint {
             detectedClients = MCPClientInstaller.detectAll(endpoint: endpoint)
         } else {
             detectedClients = []
@@ -938,7 +927,7 @@ struct MCPSettingsPane: View {
             return UIPasteboard.general.string
             #endif
         }()
-        guard let raw, let payload = MCPSetupLink.parsePairingText(raw) else {
+        guard let raw, let payload = MCPSetupLink.parseDeviceInvitation(raw) else {
             pasteFeedback = L10n.text(
                 lang,
                 en: "Clipboard does not contain a Tally setup link (tally://mcp?...).",
@@ -947,25 +936,40 @@ struct MCPSettingsPane: View {
             )
             return
         }
-        Task { await applyPairingPayload(payload) }
+        pendingPairing = payload
     }
 
-    private func applyPairingPayload(_ payload: MCPPairingPayload) async {
-        pasteFeedback = nil
-        deployError = nil
-        let result = await remoteMCP.connectAndSync(
-            url: payload.baseURL.absoluteString,
-            syncSecret: payload.syncSecret,
-            accessToken: payload.accessToken,
-            settings: settings,
-            store: store
-        )
-        switch result {
-        case .success:
+    private func createDeviceInvitation() async {
+        isCreatingInvite = true
+        inviteError = nil
+        defer { isCreatingInvite = false }
+        do {
+            pairingDeepLink = try await remoteMCP.makeDeviceInvitation(settings: settings)
+            showingQRCode = true
+        } catch {
+            inviteError = (error as? RemoteMCPError)?.localizedMessage(in: settings.language) ?? error.localizedDescription
+        }
+    }
+
+    private func approveStoredConnection() async {
+        guard let creds = cloudCreds else { return }
+        let result = await remoteMCP.connectAndSync(url: creds.url, syncSecret: creds.syncSecret, accessToken: creds.accessToken, settings: settings, store: store)
+        if case .failure(let error) = result { pasteFeedback = error.localizedDescription }
+        refreshState()
+    }
+
+    private func disconnectCloud() async {
+        isDisconnecting = true
+        disconnectError = nil
+        defer { isDisconnecting = false }
+        do {
+            try await remoteMCP.disconnect(settings: settings)
+            manualURLDraft = ""
+            manualSyncDraft = ""
+            manualTokenDraft = ""
             refreshState()
-        case .failure(let error):
-            pasteFeedback = error.localizedDescription
-            deployError = error.localizedDescription
+        } catch {
+            disconnectError = (error as? RemoteMCPError)?.localizedMessage(in: settings.language) ?? error.localizedDescription
         }
     }
 
@@ -1122,7 +1126,7 @@ struct MCPSettingsPane: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         #elseif os(iOS)
-        UIPasteboard.general.string = text
+        UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
         #endif
     }
 }

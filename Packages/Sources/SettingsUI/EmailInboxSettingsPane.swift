@@ -236,10 +236,16 @@ struct EmailInboxSettingsPane: View {
         testStatus = nil
         defer { isTesting = false }
 
-        let result = await emailInbox.testConnection(url: urlDraft, secret: secretDraft, language: settings.language)
+        let ledgerID = store.ledgerID
+        let result = await emailInbox.testConnection(url: urlDraft, secret: secretDraft, settings: settings)
+        guard store.ledgerID == ledgerID else { return }
         switch result {
         case .success(let pendingCount):
-            _ = settings.saveEmailInbox(url: urlDraft, secret: secretDraft)
+            guard settings.saveEmailInbox(url: urlDraft, secret: secretDraft) else {
+                testIsError = true
+                testStatus = L10n.text(settings.language, en: "Could not save the inbox secret to Keychain.", vi: "Không thể lưu mã bí mật vào Chuỗi khóa.", zh: "无法将收件箱密钥保存到钥匙串。")
+                return
+            }
             secretDraft = ""
             testIsError = false
             testStatus = L10n.text(

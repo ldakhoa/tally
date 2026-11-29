@@ -1,10 +1,11 @@
+import { boundedBody, boundedJSON } from "../../worker-http.ts";
+
 export interface OAuthStore {
   getClient(clientId: string): { clientId: string; redirectUris: string[]; clientName: string } | null;
   saveClient(clientId: string, redirectUris: string[], clientName: string, createdAt: string): void;
   getPairingState(): { code: string | null; expiresAt: number; attempts: number };
   incrementPairingAttempts(): void;
   clearPairingCode(): void;
-  getMCPToken(): string;
   saveAuthCode(record: {
     code: string;
     clientId: string;
@@ -20,8 +21,10 @@ export interface OAuthStore {
     redirectUri: string;
     codeChallenge: string;
   } | null;
-  saveAccessToken(token: string, clientId: string, createdAt: string): void;
+  saveAccessToken(token: string, clientId: string, createdAt: string): Promise<void> | void;
 }
+
+export const OAUTH_TOKEN_TTL_SECONDS = 30 * 86_400;
 
 export function escapeHTML(value: string): string {
   return value
@@ -91,7 +94,7 @@ export async function handleOAuthRegister(
   store: OAuthStore,
   corsHeaders: Record<string, string>
 ): Promise<Response> {
-  const body = (await request.json().catch(() => null)) as {
+  const body = await boundedJSON(request, 16_384) as {
     redirect_uris?: unknown;
     client_name?: unknown;
   } | null;
@@ -163,7 +166,8 @@ export async function handleOAuthAuthorizePost(
   store: OAuthStore,
   nowMs = Date.now()
 ): Promise<Response> {
-  const text = await request.text();
+  const text = await boundedBody(request, 16_384);
+  if (text === null) return htmlResponse(renderErrorPage("Request too large."), 413);
   const form = new URLSearchParams(text);
   const clientId = form.get("client_id") ?? "";
   const redirectUri = form.get("redirect_uri") ?? "";
@@ -178,21 +182,15 @@ export async function handleOAuthAuthorizePost(
   }
 
   const pairing = store.getPairingState();
-  const mcpToken = store.getMCPToken();
-
   let authorized = false;
-  if (mcpToken && (await constantTimeEqual(secretInput, mcpToken))) {
-    authorized = true;
-  } else if (
-    pairing.code &&
-    pairing.expiresAt > nowMs &&
-    pairing.attempts < 5 &&
-    (await constantTimeEqual(secretInput, pairing.code))
-  ) {
-    authorized = true;
-    store.clearPairingCode();
-  } else if (pairing.code) {
-    store.incrementPairingAttempts();
+  if (pairing.code && pairing.expiresAt > nowMs && pairing.attempts < 5) {
+    const matches = await constantTimeEqual(secretInput, pairing.code);
+    const current = store.getPairingState();
+    if (current.code === pairing.code && current.expiresAt === pairing.expiresAt && current.attempts < 5) {
+      authorized = matches;
+      if (authorized) store.clearPairingCode();
+      else store.incrementPairingAttempts();
+    }
   }
 
   if (!authorized) {
@@ -240,13 +238,15 @@ export async function handleOAuthToken(
   const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
   let params: URLSearchParams;
   if (contentType.includes("application/json")) {
-    const json = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const json = (await boundedJSON(request, 16_384) ?? {}) as Record<string, unknown>;
     params = new URLSearchParams();
     for (const [k, v] of Object.entries(json)) {
       if (typeof v === "string") params.set(k, v);
     }
   } else {
-    params = new URLSearchParams(await request.text());
+    const body = await boundedBody(request, 16_384);
+    if (body === null) return jsonResponse({ error: "invalid_request" }, 413, corsHeaders);
+    params = new URLSearchParams(body);
   }
 
   const grantType = params.get("grant_type") ?? "";
@@ -258,7 +258,7 @@ export async function handleOAuthToken(
   if (grantType !== "authorization_code") {
     return jsonResponse({ error: "unsupported_grant_type" }, 400, corsHeaders);
   }
-  if (!code || !codeVerifier) {
+  if (!code || !clientId || !redirectUri || !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) {
     return jsonResponse({ error: "invalid_request" }, 400, corsHeaders);
   }
 
@@ -266,10 +266,10 @@ export async function handleOAuthToken(
   if (!consumed) {
     return jsonResponse({ error: "invalid_grant", error_description: "Code invalid or expired" }, 400, corsHeaders);
   }
-  if (clientId && consumed.clientId !== clientId) {
+  if (consumed.clientId !== clientId) {
     return jsonResponse({ error: "invalid_grant", error_description: "Client mismatch" }, 400, corsHeaders);
   }
-  if (redirectUri && consumed.redirectUri !== redirectUri) {
+  if (consumed.redirectUri !== redirectUri) {
     return jsonResponse({ error: "invalid_grant", error_description: "Redirect URI mismatch" }, 400, corsHeaders);
   }
 
@@ -279,13 +279,13 @@ export async function handleOAuthToken(
   }
 
   const accessToken = `tly_${randomHex(32)}`;
-  store.saveAccessToken(accessToken, consumed.clientId, new Date(nowMs).toISOString());
+  await store.saveAccessToken(accessToken, consumed.clientId, new Date(nowMs).toISOString());
 
   return jsonResponse(
     {
       access_token: accessToken,
       token_type: "Bearer",
-      expires_in: 31_536_000,
+      expires_in: OAUTH_TOKEN_TTL_SECONDS,
     },
     200,
     corsHeaders
@@ -392,7 +392,7 @@ function renderAuthorizePage(opts: {
   <div class="card">
     <div class="badge">Tally Household Budget</div>
     <h1>Connect ${safeClient}</h1>
-    <p class="sub">Enter the 6-digit pairing code (or access token) shown in <strong>Tally → Settings → MCP &amp; AI Assistants</strong>.</p>
+    <p class="sub">Enter the 6-digit pairing code shown in <strong>Tally → Settings → MCP &amp; AI Assistants</strong>.</p>
     ${errBanner}
     <form method="POST" action="/oauth/authorize">
       <input type="hidden" name="client_id" value="${escapeHTML(opts.clientId)}" />

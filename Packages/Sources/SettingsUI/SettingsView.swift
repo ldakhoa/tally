@@ -42,6 +42,7 @@ public struct SettingsView: View {
 
     @State private var path: [SettingsCategory] = []
     @State private var selectedCategory: SettingsCategory = .general
+    @State private var showingPrivacyPolicy = false
 
     public init(isModal: Bool = false) {
         self.isModal = isModal
@@ -81,6 +82,22 @@ public struct SettingsView: View {
                 tabBarVisibility?.setHidden(!path.isEmpty, for: "settings")
             }
         }
+        .sheet(isPresented: $showingPrivacyPolicy) {
+            NavigationStack {
+                ScrollView {
+                    if let url = Bundle.main.url(forResource: "PrivacyPolicy", withExtension: "md"),
+                       let source = try? String(contentsOf: url, encoding: .utf8),
+                       let policy = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+                        Text(policy).textSelection(.enabled).padding(24)
+                    }
+                }
+                .navigationTitle(privacyTitle(lang))
+                .toolbar { Button(L10n.text(lang, en: "Done", vi: "Xong", zh: "完成")) { showingPrivacyPolicy = false } }
+            }
+            #if os(macOS)
+            .frame(minWidth: 540, minHeight: 430)
+            #endif
+        }
     }
 
     // MARK: - Compact iPhone Single-Column Flow
@@ -95,6 +112,7 @@ public struct SettingsView: View {
                         }
                     }
                 }
+                Button(privacyTitle(lang)) { showingPrivacyPolicy = true }
 
                 if !isModal && tabBarBottomInset > 0 {
                     Section {
@@ -159,6 +177,8 @@ public struct SettingsView: View {
                                 }
                             }
                         }
+                        Button(privacyTitle(lang)) { showingPrivacyPolicy = true }
+                            .padding(.vertical, 8)
                     }
                     .padding(.horizontal, 10)
                     .padding(.bottom, 16)
@@ -187,6 +207,10 @@ public struct SettingsView: View {
     }
 
     // MARK: - Shared Row & Pane Builders
+
+    private func privacyTitle(_ language: AppLanguage) -> String {
+        L10n.text(language, en: "Privacy Policy", vi: "Chính sách quyền riêng tư", zh: "隐私政策")
+    }
 
     private struct CategoryMeta {
         let symbol: String

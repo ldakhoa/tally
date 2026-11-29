@@ -1,36 +1,27 @@
-# Tally Cloud Email Inbox (Cloudflare Worker)
+# Tally Bank Email Inbox
 
-Hands-free bank email capture for Singapore & Vietnam banks (DBS, OCBC, UOB, Trust, PayNow, Grab, Vietcombank, Techcombank…) with **zero Apple Shortcuts required** for emails.
+The inbox Worker runs in your Cloudflare account. It queues individual bank alerts sent by an authenticated HTTPS forwarder. Tally acknowledges alerts after processing them. Pending alerts expire after seven days.
 
-## 1. Deploy the Worker (Free Tier)
+## Deploy the Worker
 
-```bash
-cd tools/email-inbox
+From `tools/email-inbox`, install dependencies, sign in to Cloudflare, and deploy.
+
+```sh
 npm install
 npx wrangler login
-npx wrangler deploy
-```
-
-Generate a strong secret and save it in Cloudflare:
-
-```bash
-openssl rand -hex 24
+npm run deploy
 npx wrangler secret put INBOX_SECRET
+npx wrangler secret put INBOX_INGEST_SECRET
 ```
 
-## 2. Connect Your Bank Emails (Pick Either Method)
+Create two separate random secrets in a password manager and paste each one when Wrangler prompts for it. The `INBOX_SECRET` is for Tally to read and acknowledge alerts. Give the forwarder only the separate `INBOX_INGEST_SECRET`.
 
-### Option A — Gmail (Zero custom domain, works for both you & your wife)
-1. Open [script.google.com](https://script.google.com) → **New project**.
-2. Paste `gmail-forwarder.gs` and fill in `WORKER_URL`, `INBOX_SECRET`, and `MEMBER_NAME` (`"Khoa"` on your Gmail, `"Wife"` on hers).
-3. Add a **Time-driven trigger** every **5 minutes** for `syncBankAlertsToTally`.
+## Configure Gmail forwarding
 
-### Option B — Cloudflare Email Routing (Custom domain)
-1. In Cloudflare Dashboard → **Email → Email Routing → Routing Rules**, route `tally@yourdomain.com` (and optionally `tally+wife@yourdomain.com`) to Worker **`tally-email-inbox`**.
-2. Forward DBS/OCBC/UOB bank alert emails from Gmail/iCloud Mail to that address.
+1. Create a Gmail label named `TallyForward` and apply it with a filter that matches the transaction alerts you want shared. Exclude statements, security notices, and verification messages.
+2. Create a Google Apps Script project and enable the advanced Gmail service under **Services**. Paste `gmail-forwarder.gs` into the project.
+3. In **Project Settings → Script Properties**, set `TALLY_WORKER_URL` to your Worker’s HTTPS `/v1/ingest` URL, `TALLY_INGEST_SECRET` to the write-only value, and optionally `TALLY_MEMBER_NAME` to the recipient’s household label.
+4. Run `syncBankAlertsToTally` once to review the selected messages and authorize Gmail access. Add a time-based trigger for the same function if you want periodic forwarding.
+5. In **Tally → Settings → Cloud Bank Email Inbox**, enter your Worker’s base HTTPS URL and the `INBOX_SECRET`. Tally parses alerts locally using Apple Intelligence when available or the built-in text parser.
 
-## 3. Connect Tally iOS
-
-Open **Tally → Settings → Auto-Capture & Shortcuts → Cloud Bank Email Inbox**:
-- Enter your Worker URL (`https://tally-email-inbox.<subdomain>.workers.dev`) and `INBOX_SECRET`.
-- Tap **Save & Test** — Tally automatically pulls new bank emails whenever you open the app, parses them with Claude AI (or offline parser), tags the right household member, syncs via iCloud, and deletes them from the Worker immediately after acknowledging.
+Remove older Email Routing rules and thread-based Gmail triggers when upgrading. Check the Gmail filter before enabling the new trigger.
