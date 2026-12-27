@@ -9,7 +9,7 @@ import SyncKit
 import TallyCore
 import ThemeTokens
 
-/// App-wide settings stored in UserDefaults + Keychain (for the Claude API key).
+/// App-wide settings stored in UserDefaults + Keychain (for the Claude and OpenAI API keys).
 @MainActor
 @Observable
 public final class AppSettings {
@@ -21,7 +21,7 @@ public final class AppSettings {
     }
 
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private var checkTask: Task<Void, Never>?
+    @ObservationIgnored private var checkTasks: [AIVendor: Task<Void, Never>] = [:]
 
     public var isShowingSettings = false
     public var isShowingAskTally = false
@@ -109,6 +109,17 @@ public final class AppSettings {
         didSet {
             defaults.set(modelID, forKey: Keys.modelID)
             connectionStatus = .unchecked
+        }
+    }
+
+    public var allowsOpenAIDataSharing: Bool {
+        didSet { defaults.set(allowsOpenAIDataSharing, forKey: Keys.allowsOpenAIDataSharing) }
+    }
+
+    public var openAIModelID: String {
+        didSet {
+            defaults.set(openAIModelID, forKey: Keys.openAIModelID)
+            openAIConnectionStatus = .unchecked
         }
     }
 
@@ -252,35 +263,36 @@ public final class AppSettings {
     public private(set) var workspaceID = ""
     public private(set) var connectionStatus: ConnectionStatus = .unchecked
 
+    public private(set) var hasOpenAIKey = false
+    public private(set) var openAIKeyIsShared = false
+    public private(set) var openAIKeyHint: String?
+    public private(set) var openAIConnectionStatus: ConnectionStatus = .unchecked
+
+    public var openAIModel: OpenAIModel { OpenAIModel.resolve(id: openAIModelID) }
     public var model: ClaudeModel { ClaudeModel.resolve(id: modelID) }
     public var appleIntelligenceStatus: AppleIntelligenceStatus { AppleIntelligenceStatus.current() }
     public var isAppleIntelligenceAvailable: Bool { appleIntelligenceStatus.isAvailable }
 
-    public var isAIReady: Bool {
-        switch aiProvider {
-        case .appleIntelligence: return isAppleIntelligenceAvailable
-        case .claude: return allowsAnthropicDataSharing && hasAPIKey
-        case .auto: return isAppleIntelligenceAvailable || (allowsAnthropicDataSharing && hasAPIKey)
-        }
-    }
+    private var isClaudeReady: Bool { allowsAnthropicDataSharing && hasAPIKey }
+    private var isOpenAIReady: Bool { allowsOpenAIDataSharing && hasOpenAIKey }
+
+    public var isAIReady: Bool { resolvedBackend(for: .assistantChat) != nil }
 
     public func resolvedBackend(for purpose: AIRequestPurpose = .assistantChat) -> ResolvedAIBackend? {
-        switch aiProvider {
-        case .appleIntelligence:
-            return isAppleIntelligenceAvailable ? .appleIntelligence : nil
-        case .claude:
-            return allowsAnthropicDataSharing && hasAPIKey ? .claude : nil
-        case .auto:
-            switch purpose {
-            case .parsing, .siri:
-                if isAppleIntelligenceAvailable { return .appleIntelligence }
-                if allowsAnthropicDataSharing && hasAPIKey { return .claude }
-                return nil
-            case .assistantChat:
-                if allowsAnthropicDataSharing && hasAPIKey { return .claude }
-                if isAppleIntelligenceAvailable { return .appleIntelligence }
-                return nil
-            }
+        aiProvider.backend(
+            for: purpose,
+            appleReady: isAppleIntelligenceAvailable,
+            claudeReady: isClaudeReady,
+            openAIReady: isOpenAIReady
+        )
+    }
+
+    /// Name of the model answering through `backend`, as shown in the chat header.
+    public func modelName(for backend: ResolvedAIBackend) -> String {
+        switch backend {
+        case .appleIntelligence: return L10n.text(language, en: "Apple Intelligence", vi: "Apple Intelligence", zh: "Apple 智能")
+        case .claude: return model.name
+        case .openAI: return openAIModel.name
         }
     }
 
@@ -294,13 +306,22 @@ public final class AppSettings {
             return hasAPIKey
                 ? model.name
                 : L10n.text(lang, en: "Claude · Not set up", vi: "Claude · Chưa thiết lập", zh: "Claude · 未配置")
+        case .openAI:
+            return hasOpenAIKey
+                ? openAIModel.name
+                : L10n.text(lang, en: "GPT · Not set up", vi: "GPT · Chưa thiết lập", zh: "GPT · 未配置")
         case .auto:
-            if isAppleIntelligenceAvailable && hasAPIKey {
-                return L10n.text(lang, en: "Auto · Apple + Claude", vi: "Tự động · Apple + Claude", zh: "自动 · Apple + Claude")
+            // Same order as `resolvedBackend`: Claude first, then GPT.
+            let usesOpenAI = isOpenAIReady && !isClaudeReady
+            let cloudName = usesOpenAI ? "GPT" : "Claude"
+            let cloudModel = usesOpenAI ? openAIModel.name : model.name
+            let hasCloudKey = usesOpenAI || hasAPIKey
+            if isAppleIntelligenceAvailable && hasCloudKey {
+                return L10n.text(lang, en: "Auto · Apple + \(cloudName)", vi: "Tự động · Apple + \(cloudName)", zh: "自动 · Apple + \(cloudName)")
             } else if isAppleIntelligenceAvailable {
                 return L10n.text(lang, en: "Auto · Apple Intelligence", vi: "Tự động · Apple Intelligence", zh: "自动 · Apple 智能")
-            } else if hasAPIKey {
-                return L10n.text(lang, en: "Auto · \(model.name)", vi: "Tự động · \(model.name)", zh: "自动 · \(model.name)")
+            } else if hasCloudKey {
+                return L10n.text(lang, en: "Auto · \(cloudModel)", vi: "Tự động · \(cloudModel)", zh: "自动 · \(cloudModel)")
             } else {
                 return L10n.text(lang, en: "Not set up", vi: "Chưa thiết lập", zh: "未配置")
             }
@@ -351,6 +372,8 @@ public final class AppSettings {
         self.aiProvider = storedProvider
         self.allowsAnthropicDataSharing = defaults.bool(forKey: Keys.allowsAnthropicDataSharing)
         self.modelID = storedModel
+        self.allowsOpenAIDataSharing = defaults.bool(forKey: Keys.allowsOpenAIDataSharing)
+        self.openAIModelID = defaults.string(forKey: Keys.openAIModelID) ?? OpenAIModel.default.id
         self.autoParseWithAI = storedAutoAI
         self.flagAutoCapturedForReview = storedFlagReview
         self.syncsWithICloud = storedSync
@@ -401,6 +424,10 @@ public final class AppSettings {
             apiKeyHint = nil
             workspaceID = defaults.string(forKey: Keys.workspaceID) ?? ""
         }
+        let openAIKey = KeychainStore.saved(.openAI)
+        hasOpenAIKey = openAIKey != nil
+        openAIKeyIsShared = openAIKey?.kind == .shared
+        openAIKeyHint = openAIKey?.details.hint
     }
 
     @discardableResult
@@ -413,6 +440,21 @@ public final class AppSettings {
             return true
         }
         let ok = KeychainStore.saveAPIKey(trimmed, workspaceID: workspaceID)
+        refreshKeychain()
+        return ok
+    }
+
+    /// Saves the OpenAI key to the Keychain, or removes it when `rawKey` is empty.
+    @discardableResult
+    public func setOpenAIKey(_ rawKey: String) -> Bool {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        openAIConnectionStatus = .unchecked
+        var ok = true
+        if trimmed.isEmpty {
+            KeychainStore.deleteAPIKey(.openAI)
+        } else {
+            ok = KeychainStore.saveAPIKey(trimmed, vendor: .openAI)
+        }
         refreshKeychain()
         return ok
     }
@@ -445,6 +487,24 @@ public final class AppSettings {
         )
     }
 
+    public func makeOpenAIClient() -> (any AIClient)? {
+        guard allowsOpenAIDataSharing else { return nil }
+        return openAIClientForConnectionCheck()
+    }
+
+    private func openAIClientForConnectionCheck() -> (any AIClient)? {
+        guard let creds = KeychainStore.readAPIKeyForRequest(.openAI) else { return nil }
+        return OpenAIClient(apiKey: creds.key, model: openAIModel)
+    }
+
+    /// Cloud assistant that takes over when Apple Intelligence returns nothing. GPT steps in only
+    /// in Auto; choosing Apple Intelligence never sends data to OpenAI.
+    func makeCloudFallbackClient() -> (client: any AIClient, vendor: AIVendor)? {
+        if let claude = makeClaudeClient() { return (claude, .anthropic) }
+        if aiProvider == .auto, let openAI = makeOpenAIClient() { return (openAI, .openAI) }
+        return nil
+    }
+
     public func makeAIClient(for purpose: AIRequestPurpose = .parsing) -> (any AIClient)? {
         guard let backend = resolvedBackend(for: purpose) else { return nil }
         switch backend {
@@ -452,6 +512,8 @@ public final class AppSettings {
             return makeOnDeviceParsingClient()
         case .claude:
             return makeClaudeClient()
+        case .openAI:
+            return makeOpenAIClient()
         }
     }
 
@@ -464,17 +526,18 @@ public final class AppSettings {
         return nil
     }
 
-    public func checkConnection() {
-        checkTask?.cancel()
-        guard let client = claudeClientForConnectionCheck() else {
-            connectionStatus = .failed(ClaudeError.missingAPIKey.localizedMessage(in: language))
+    public func checkConnection(_ vendor: AIVendor = .anthropic) {
+        checkTasks[vendor]?.cancel()
+        let client = vendor == .openAI ? openAIClientForConnectionCheck() : claudeClientForConnectionCheck()
+        guard let client else {
+            setConnectionStatus(.failed(ClaudeError.missingAPIKey.localizedMessage(in: language, vendor: vendor)), for: vendor)
             return
         }
-        connectionStatus = .checking
+        setConnectionStatus(.checking, for: vendor)
         let lang = language
-        checkTask = Task {
+        checkTasks[vendor] = Task {
             do {
-                let outcome = try await ConnectionCheck.run(client)
+                let outcome = try await ConnectionCheck.run(client, vendor: vendor)
                 switch outcome {
                 case .connected(let answeredModel):
                     let text = L10n.text(
@@ -483,15 +546,22 @@ public final class AppSettings {
                         vi: "Đã kết nối\(answeredModel.map { " (\($0))" } ?? "").",
                         zh: "已连接\(answeredModel.map { "（\($0)）" } ?? "")。"
                     )
-                    self.connectionStatus = .connected(text)
+                    self.setConnectionStatus(.connected(text), for: vendor)
                 case .failed(let message):
-                    self.connectionStatus = .failed(message)
+                    self.setConnectionStatus(.failed(message), for: vendor)
                 }
             } catch is CancellationError {
                 return
             } catch {
-                self.connectionStatus = .failed(error.localizedDescription)
+                self.setConnectionStatus(.failed(error.localizedDescription), for: vendor)
             }
+        }
+    }
+
+    private func setConnectionStatus(_ status: ConnectionStatus, for vendor: AIVendor) {
+        switch vendor {
+        case .anthropic: connectionStatus = status
+        case .openAI: openAIConnectionStatus = status
         }
     }
 
@@ -671,6 +741,8 @@ public final class AppSettings {
         static let appearance = "tally.appearance"
         static let aiProvider = "tally.ai.provider"
         static let allowsAnthropicDataSharing = "tally.ai.anthropicDataSharingApproved"
+        static let allowsOpenAIDataSharing = "tally.ai.openAIDataSharingApproved"
+        static let openAIModelID = "tally.openai.model"
         static let modelID = "tally.claude.model"
         static let workspaceID = "tally.claude.workspace"
         static let autoParseWithAI = "tally.ai.autoParse"

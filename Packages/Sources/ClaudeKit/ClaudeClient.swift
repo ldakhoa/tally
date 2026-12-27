@@ -66,6 +66,51 @@ public struct RetryPolicy: Sendable {
         }
         return baseDelay * pow(2, Double(attempt - 1))
     }
+
+    /// Sends `request` until it is accepted, retrying connection failures and the API errors
+    /// `isRetryable` allows.
+    func open(
+        _ request: URLRequest,
+        transport: HTTPStreamingTransport,
+        isRetryable: (ClaudeError) -> Bool,
+        makeError: (_ status: Int, _ body: String, _ headers: [String: String]) -> ClaudeError
+    ) async throws -> HTTPStreamingResponse {
+        var attempt = 0
+        while true {
+            attempt += 1
+            try Task.checkCancellation()
+
+            let response: HTTPStreamingResponse
+            do {
+                response = try await transport.send(request)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                if attempt <= maxRetries {
+                    try await sleep(delay(afterAttempt: attempt, retryAfter: nil))
+                    continue
+                }
+                throw ClaudeError.network(error.localizedDescription)
+            }
+
+            if (200..<300).contains(response.statusCode) {
+                return response
+            }
+
+            var body = ""
+            do {
+                for try await line in response.lines {
+                    body += line
+                    body += "\n"
+                }
+            } catch {}
+
+            let error = makeError(response.statusCode, body, response.headers)
+            guard attempt <= maxRetries, isRetryable(error) else { throw error }
+            try await sleep(delay(afterAttempt: attempt, retryAfter: response.headers["retry-after"]))
+        }
+    }
 }
 
 public struct ClaudeClient: AIClient {
@@ -212,44 +257,15 @@ public struct ClaudeClient: AIClient {
             throw ClaudeError.malformedResponse("The request could not be encoded.")
         }
 
-        var attempt = 0
-        while true {
-            attempt += 1
-            try Task.checkCancellation()
-
-            let response: HTTPStreamingResponse
-            do {
-                response = try await transport.send(urlRequest)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try Task.checkCancellation()
-                if attempt <= retryPolicy.maxRetries {
-                    try await retryPolicy.sleep(retryPolicy.delay(afterAttempt: attempt, retryAfter: nil))
-                    continue
-                }
-                throw ClaudeError.network(error.localizedDescription)
-            }
-
-            if (200..<300).contains(response.statusCode) {
-                return response
-            }
-
-            var body = ""
-            do {
-                for try await line in response.lines {
-                    body += line
-                    body += "\n"
-                }
-            } catch {}
-
-            if attempt <= retryPolicy.maxRetries, RetryPolicy.isRetryable(status: response.statusCode) {
-                let delay = retryPolicy.delay(afterAttempt: attempt, retryAfter: response.headers["retry-after"])
-                try await retryPolicy.sleep(delay)
-                continue
-            }
-            throw Self.error(status: response.statusCode, body: body, headers: response.headers)
-        }
+        return try await retryPolicy.open(
+            urlRequest,
+            transport: transport,
+            isRetryable: { error in
+                guard case .api(let status, _, _, _) = error else { return false }
+                return RetryPolicy.isRetryable(status: status)
+            },
+            makeError: Self.error
+        )
     }
 
     static func error(status: Int, body: String, headers: [String: String]) -> ClaudeError {

@@ -19,7 +19,7 @@ struct ClaudeSettingsPane: View {
         let lang = settings.language
 
         Form {
-            // AI Provider selector (Auto / Apple Intelligence / Claude)
+            // AI Provider selector (Auto / Apple Intelligence / Claude / GPT)
             Section {
                 ForEach(AIProvider.allCases) { option in
                     Button {
@@ -54,7 +54,7 @@ struct ClaudeSettingsPane: View {
             }
 
             // Apple Intelligence (On-Device Foundation Models) status
-            if settings.aiProvider != .claude {
+            if settings.aiProvider == .auto || settings.aiProvider == .appleIntelligence {
                 let appleStatus = settings.appleIntelligenceStatus
                 Section {
                     HStack(alignment: .top, spacing: 12) {
@@ -78,7 +78,7 @@ struct ClaudeSettingsPane: View {
             }
 
             // Claude (Anthropic API) section
-            if settings.aiProvider != .appleIntelligence {
+            if settings.aiProvider == .auto || settings.aiProvider == .claude {
             Section {
                 Toggle(isOn: $settings.allowsAnthropicDataSharing) {
                     Text(L10n.text(lang, en: "Allow Anthropic to process my data", vi: "Cho phép Anthropic xử lý dữ liệu của tôi", zh: "允许 Anthropic 处理我的数据"))
@@ -273,7 +273,11 @@ struct ClaudeSettingsPane: View {
             } header: {
                 formSectionHeader(L10n.text(lang, en: "Claude Model", vi: "Model Claude", zh: "Claude 模型"))
             }
-            } // end if settings.aiProvider != .appleIntelligence
+            } // end Claude sections
+
+            if settings.aiProvider == .auto || settings.aiProvider == .openAI {
+                OpenAISettingsSections()
+            }
 
             Section {
                 Toggle(isOn: $settings.autoParseWithAI) {
@@ -326,6 +330,7 @@ struct ClaudeSettingsPane: View {
         case .auto: return "wand.and.stars"
         case .appleIntelligence: return "apple.intelligence"
         case .claude: return "sparkles"
+        case .openAI: return "message.fill"
         }
     }
 
