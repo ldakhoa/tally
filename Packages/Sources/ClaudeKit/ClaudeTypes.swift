@@ -223,6 +223,9 @@ public struct ClaudeMessage: Codable, Hashable, Sendable {
     public var role: Role
     public var content: String
     public var blocks: [ClaudeContentBlock]?
+    /// OpenAI's own output items for this reply (including encrypted reasoning), replayed as they
+    /// came during a tool loop. Left out of `CodingKeys`, so Anthropic never receives them.
+    public var openAIOutput: [JSONValue]?
 
     enum CodingKeys: String, CodingKey {
         case role, content
@@ -342,6 +345,8 @@ public struct ClaudeCompletion: Hashable, Sendable {
     public var model: String?
     public var inputTokens: Int?
     public var outputTokens: Int?
+    /// See `ClaudeMessage.openAIOutput`; `nil` for other providers.
+    public var openAIOutput: [JSONValue]?
 
     public init(
         text: String = "",
@@ -369,6 +374,13 @@ public struct ClaudeCompletion: Hashable, Sendable {
         }
         result.append(contentsOf: toolUses.map { .toolUse($0) })
         return result
+    }
+
+    /// The assistant message to keep in the conversation before sending tool results.
+    public var assistantMessage: ClaudeMessage {
+        var message = ClaudeMessage.assistant(blocks: assistantBlocks)
+        message.openAIOutput = openAIOutput
+        return message
     }
 }
 
@@ -408,6 +420,15 @@ public enum APIProblem: Equatable, Sendable {
         }
         if lowered.hasPrefix("workspace "), lowered.contains("not found") { return .workspaceNotFound }
         if lowered.contains("credit balance") { return .outOfCredit }
+        // OpenAI reports billing, limits and overload through specific codes.
+        switch type {
+        case "insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached": return .outOfCredit
+        case "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+             "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded": return .billing
+        case "model_not_found": return .modelUnavailable
+        case "server_is_overloaded", "service_unavailable_error": return .overloaded
+        default: break
+        }
         switch (status, type) {
         case (401, _), (_, "authentication_error"): return .keyRejected
         case (402, _), (_, "billing_error"): return .billing
@@ -421,19 +442,32 @@ public enum APIProblem: Equatable, Sendable {
     }
 }
 
+/// Cloud service behind a request, for wording errors and picking the stored key.
+public enum AIVendor: String, CaseIterable, Hashable, Sendable {
+    case anthropic
+    case openAI
+
+    public var assistantName: String { self == .openAI ? "GPT" : "Claude" }
+    public var companyName: String { self == .openAI ? "OpenAI" : "Anthropic" }
+    public var consoleName: String { self == .openAI ? "OpenAI Platform" : "Claude Console" }
+}
+
 extension ClaudeError {
     public var apiProblem: APIProblem? {
         guard case .api(let status, let type, let message, _) = self else { return nil }
         return APIProblem.classify(status: status, type: type, message: message)
     }
 
-    public func localizedMessage(in language: AppLanguage) -> String {
+    /// `vendor` names the service that failed, since every client reports the same error type.
+    public func localizedMessage(in language: AppLanguage, vendor: AIVendor = .anthropic) -> String {
+        let assistant = vendor.assistantName
+        let company = vendor.companyName
         switch self {
         case .missingAPIKey:
             return L10n.text(language,
-                en: "Add your Anthropic API key in Settings to use AI features.",
-                vi: "Thêm Anthropic API key trong Cài đặt để dùng tính năng AI.",
-                zh: "请在设置中添加您的 Anthropic API 密钥以使用 AI 功能。")
+                en: "Add your \(company) API key in Settings to use AI features.",
+                vi: "Thêm \(company) API key trong Cài đặt để dùng tính năng AI.",
+                zh: "请在设置中添加您的 \(company) API 密钥以使用 AI 功能。")
         case .api(let status, _, let message, _):
             switch apiProblem ?? .other {
             case .workspaceRequired:
@@ -453,9 +487,9 @@ extension ClaudeError {
                     zh: "未找到此 API 密钥对应的 Workspace。")
             case .outOfCredit:
                 return L10n.text(language,
-                    en: "Your Anthropic API account has run out of credit.",
-                    vi: "Tài khoản Anthropic API đã hết credit.",
-                    zh: "您的 Anthropic API 账户余额已用尽。")
+                    en: "Your \(company) API account has run out of credit.",
+                    vi: "Tài khoản \(company) API đã hết credit.",
+                    zh: "您的 \(company) API 账户余额已用尽。")
             case .keyRejected:
                 return L10n.text(language,
                     en: "The API key was rejected. Check it in Settings.",
@@ -463,9 +497,9 @@ extension ClaudeError {
                     zh: "API 密钥被拒绝，请在设置中检查。")
             case .billing:
                 return L10n.text(language,
-                    en: "Check Billing in the Claude Console.",
-                    vi: "Kiểm tra mục Billing trên Claude Console.",
-                    zh: "请在 Claude Console 中检查账单设置。")
+                    en: "Check Billing in the \(vendor.consoleName).",
+                    vi: "Kiểm tra mục Billing trên \(vendor.consoleName).",
+                    zh: "请在 \(vendor.consoleName) 中检查账单设置。")
             case .notAllowed:
                 return message.isEmpty
                     ? L10n.text(language, en: "This API key is not allowed to do that.", vi: "API key không có quyền thực hiện yêu cầu này.", zh: "此 API 密钥无权执行该操作。")
@@ -478,16 +512,16 @@ extension ClaudeError {
             case .rateLimited:
                 return L10n.text(language, en: "Rate limit reached. Try again in a moment.", vi: "Đạt giới hạn tốc độ. Thử lại sau giây lát.", zh: "已达到请求频率限制，请稍后再试。")
             case .overloaded:
-                return L10n.text(language, en: "Claude is overloaded right now. Try again shortly.", vi: "Claude đang quá tải. Thử lại sau giây lát.", zh: "Claude 当前负载过高，请稍后重试。")
+                return L10n.text(language, en: "\(assistant) is overloaded right now. Try again shortly.", vi: "\(assistant) đang quá tải. Thử lại sau giây lát.", zh: "\(assistant) 当前负载过高，请稍后重试。")
             case .serverError:
-                return L10n.text(language, en: "Claude API error (\(status)). Try again.", vi: "Lỗi Claude API (\(status)). Thử lại sau.", zh: "Claude API 错误（\(status)），请重试。")
+                return L10n.text(language, en: "\(company) API error (\(status)). Try again.", vi: "Lỗi \(company) API (\(status)). Thử lại sau.", zh: "\(company) API 错误（\(status)），请重试。")
             case .other:
                 return message.isEmpty
                     ? L10n.text(language, en: "Request failed (\(status)).", vi: "Yêu cầu thất bại (\(status)).", zh: "请求失败（\(status)）。")
                     : message
             }
         case .refused:
-            return L10n.text(language, en: "Claude declined to answer this request.", vi: "Claude từ chối trả lời yêu cầu này.", zh: "Claude 拒绝回答此请求。")
+            return L10n.text(language, en: "\(assistant) declined to answer this request.", vi: "\(assistant) từ chối trả lời yêu cầu này.", zh: "\(assistant) 拒绝回答此请求。")
         case .truncated:
             return L10n.text(language, en: "The reply was cut off. Try again.", vi: "Phản hồi bị cắt ngắn. Hãy thử lại.", zh: "回复被截断，请重试。")
         case .malformedResponse(let detail):

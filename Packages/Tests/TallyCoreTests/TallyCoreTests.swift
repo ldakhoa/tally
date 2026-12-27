@@ -150,10 +150,30 @@ final class TallyCoreTests: XCTestCase {
     }
 
     func testAIProviderLocalization() {
-        XCTAssertEqual(AIProvider.allCases, [.auto, .appleIntelligence, .claude])
+        XCTAssertEqual(AIProvider.allCases, [.auto, .appleIntelligence, .claude, .openAI])
         XCTAssertEqual(AIProvider.appleIntelligence.title(in: .chinese), "Apple 智能")
         XCTAssertEqual(AIProvider.auto.shortTitle(in: .vietnamese), "Tự động")
         XCTAssertEqual(AIProvider.claude.shortTitle(in: .english), "Claude")
+        XCTAssertEqual(AIProvider.openAI.shortTitle(in: .english), "GPT")
+        XCTAssertEqual(AIProvider(rawValue: "openai"), .openAI)
+    }
+
+    func testAIProviderPicksBackendFromWhatIsSetUp() {
+        func pick(_ provider: AIProvider, _ purpose: AIRequestPurpose, apple: Bool = false, claude: Bool = false, openAI: Bool = false) -> ResolvedAIBackend? {
+            provider.backend(for: purpose, appleReady: apple, claudeReady: claude, openAIReady: openAI)
+        }
+        // An explicit choice never falls through to another provider.
+        XCTAssertEqual(pick(.openAI, .assistantChat, apple: true, claude: true, openAI: true), .openAI)
+        XCTAssertNil(pick(.openAI, .assistantChat, apple: true, claude: true))
+        XCTAssertNil(pick(.claude, .parsing, apple: true, openAI: true))
+        XCTAssertNil(pick(.appleIntelligence, .siri, claude: true, openAI: true))
+        // Auto: on-device first for parsing, cloud first for chat, Claude before GPT.
+        XCTAssertEqual(pick(.auto, .parsing, apple: true, claude: true, openAI: true), .appleIntelligence)
+        XCTAssertEqual(pick(.auto, .siri, openAI: true), .openAI)
+        XCTAssertEqual(pick(.auto, .assistantChat, apple: true, claude: true, openAI: true), .claude)
+        XCTAssertEqual(pick(.auto, .assistantChat, apple: true, openAI: true), .openAI)
+        XCTAssertEqual(pick(.auto, .assistantChat, apple: true), .appleIntelligence)
+        XCTAssertNil(pick(.auto, .assistantChat))
     }
 
     func testExpandedCurrenciesFormattingAndZeroDecimal() {

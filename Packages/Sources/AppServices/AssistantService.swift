@@ -79,7 +79,7 @@ struct PersistedChatHistory: Codable {
     var sessions: [ChatSession]
 }
 
-/// Action-capable streaming Claude assistant with live cross-app access to
+/// Action-capable streaming assistant (Claude, GPT or Apple Intelligence) with live cross-app access to
 /// Transactions, Monthly Budgets, and Savings Goals.
 @MainActor
 @Observable
@@ -127,10 +127,13 @@ public final class AssistantService {
         loadHistoryFromDisk()
     }
 
-    /// `true` when the backend that would answer the next message can read images (Claude).
+    /// `true` when the backend that would answer the next message can read images (Claude or GPT).
     /// The on-device Apple Intelligence path sends text-only prompts.
     public static func canAttachImages(settings: AppSettings) -> Bool {
-        settings.resolvedBackend(for: .assistantChat) == .claude
+        switch settings.resolvedBackend(for: .assistantChat) {
+        case .claude, .openAI: return true
+        case .appleIntelligence, nil: return false
+        }
     }
 
     /// Placeholder that replaces an earlier turn's images in the context resent to the model.
@@ -169,9 +172,9 @@ public final class AssistantService {
     public static func imagesUnsupportedMessage(in language: AppLanguage) -> String {
         L10n.text(
             language,
-            en: "Images need the Claude assistant. Apple Intelligence on this device reads text only — switch AI provider to Claude in Settings to attach photos.",
-            vi: "Gửi ảnh cần trợ lý Claude. Apple Intelligence trên máy chỉ đọc được chữ — hãy chuyển nhà cung cấp AI sang Claude trong Cài đặt để đính kèm ảnh.",
-            zh: "发送图片需要使用 Claude 助手。本机的 Apple 智能仅支持文字——请在设置中将 AI 提供方切换为 Claude 以附加图片。"
+            en: "Images need Claude or GPT. Apple Intelligence on this device reads text only — switch AI provider to Claude or GPT in Settings to attach photos.",
+            vi: "Gửi ảnh cần Claude hoặc GPT. Apple Intelligence trên máy chỉ đọc được chữ — hãy chuyển nhà cung cấp AI sang Claude hoặc GPT trong Cài đặt để đính kèm ảnh.",
+            zh: "发送图片需要使用 Claude 或 GPT。本机的 Apple 智能仅支持文字——请在设置中将 AI 提供方切换为 Claude 或 GPT 以附加图片。"
         )
     }
 
@@ -187,7 +190,7 @@ public final class AssistantService {
         guard let backend = settings.resolvedBackend(for: .assistantChat) else {
             errorMessage = settings.aiProvider == .appleIntelligence
                 ? settings.appleIntelligenceStatus.detail(in: lang)
-                : ClaudeError.missingAPIKey.localizedMessage(in: lang)
+                : ClaudeError.missingAPIKey.localizedMessage(in: lang, vendor: settings.aiProvider == .openAI ? .openAI : .anthropic)
             return
         }
 
@@ -211,6 +214,7 @@ public final class AssistantService {
 
         activeTask?.cancel()
         activeTask = Task {
+            var vendor: AIVendor = backend == .openAI ? .openAI : .anthropic
             defer {
                 self.isStreaming = false
                 self.statusLabel = nil
@@ -256,20 +260,21 @@ public final class AssistantService {
                     throw ClaudeError.malformedResponse(settings.appleIntelligenceStatus.detail(in: lang))
                     #endif
 
-                case .claude:
-                    guard let client = settings.makeClaudeClient() else {
+                case .claude, .openAI:
+                    guard let client = settings.makeAIClient(for: .assistantChat) else {
                         throw ClaudeError.missingAPIKey
                     }
-                    lastDiagnostic = try await self.runClaudeLoop(client: client, assistantID: assistantID, settings: settings, store: store, bankAlertHint: bankAlertHint)
+                    lastDiagnostic = try await self.runCloudLoop(client: client, assistantID: assistantID, settings: settings, store: store, bankAlertHint: bankAlertHint)
                 }
 
-                // If Apple Intelligence returned empty with no actions, transparently fall back to Claude if available.
+                // If Apple Intelligence returned empty with no actions, transparently fall back to a cloud assistant if available.
                 if backend == .appleIntelligence,
                    let idx = self.messages.firstIndex(where: { $0.id == assistantID }),
                    self.messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    self.messages[idx].actions.isEmpty,
-                   let claude = settings.makeClaudeClient() {
-                    lastDiagnostic = try await self.runClaudeLoop(client: claude, assistantID: assistantID, settings: settings, store: store, bankAlertHint: bankAlertHint)
+                   let cloud = settings.makeCloudFallbackClient() {
+                    vendor = cloud.vendor
+                    lastDiagnostic = try await self.runCloudLoop(client: cloud.client, assistantID: assistantID, settings: settings, store: store, bankAlertHint: bankAlertHint)
                 }
 
                 // Final safety net: NEVER leave a silent empty assistant bubble!
@@ -309,7 +314,7 @@ public final class AssistantService {
                         self.messages[idx].text = Self.spokenSummary(for: self.messages[idx].actions, language: lang)
                     }
                 } else {
-                    self.errorMessage = err.localizedMessage(in: lang)
+                    self.errorMessage = err.localizedMessage(in: lang, vendor: vendor)
                     self.dropEmptyAssistant(id: assistantID)
                     self.popDanglingUserWireMessage()
                 }
@@ -329,7 +334,7 @@ public final class AssistantService {
     }
 
     /// One-shot cross-app assistant execution for Apple Siri (`TellTallyIntent`).
-    /// Uses Apple Intelligence (on-device) or Claude based on `settings.aiProvider`,
+    /// Uses Apple Intelligence (on-device), Claude or GPT based on `settings.aiProvider`,
     /// and falls back to offline transaction parsing if no AI backend is available.
     public static func runOneShot(
         message: String,
@@ -368,15 +373,15 @@ public final class AssistantService {
                 }
                 #endif
 
-            case .claude:
-                if let client = settings.makeClaudeClient() {
+            case .claude, .openAI:
+                if let client = settings.makeAIClient(for: .siri) {
                     let tempService = AssistantService(persist: false)
                     tempService.presentsConsentCards = false
                     tempService.wireHistory = [.user(trimmed)]
                     let tempID = UUID()
                     tempService.messages = [ChatEntry(id: tempID, role: .assistant, text: "")]
                     do {
-                        try await tempService.runClaudeLoop(client: client, assistantID: tempID, settings: settings, store: store)
+                        try await tempService.runCloudLoop(client: client, assistantID: tempID, settings: settings, store: store)
                         if let entry = tempService.messages.first(where: { $0.id == tempID }) {
                             let spoken = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !spoken.isEmpty {
@@ -434,9 +439,9 @@ public final class AssistantService {
         return (
             L10n.text(
                 lang,
-                en: "I couldn't understand that yet. Enable Apple Intelligence or add a Claude API key in Tally Settings.",
-                vi: "Mình chưa hiểu rõ yêu cầu này. Hãy bật Apple Intelligence hoặc thêm Claude API key trong Cài đặt Tally.",
-                zh: "暂时无法理解这条内容。请在 Tally 设置中开启 Apple 智能或添加 Claude API 密钥。"
+                en: "I couldn't understand that yet. Enable Apple Intelligence or add a Claude or OpenAI API key in Tally Settings.",
+                vi: "Mình chưa hiểu rõ yêu cầu này. Hãy bật Apple Intelligence hoặc thêm Claude hoặc OpenAI API key trong Cài đặt Tally.",
+                zh: "暂时无法理解这条内容。请在 Tally 设置中开启 Apple 智能或添加 Claude 或 OpenAI API 密钥。"
             ),
             []
         )
@@ -456,7 +461,7 @@ public final class AssistantService {
     }
 
     @discardableResult
-    private func runClaudeLoop(
+    private func runCloudLoop(
         client: any AIClient,
         assistantID: UUID,
         settings: AppSettings,
@@ -466,7 +471,7 @@ public final class AssistantService {
         let lang = settings.language
         // Room for: figure tools -> salary request -> figure tools again -> answer, plus actions.
         let maxToolRounds = 6
-        var diagnostic = "claude no-rounds"
+        var diagnostic = "cloud no-rounds"
         for round in 0...maxToolRounds {
             let systemPrompt = BudgetAssistantPrompt.systemPrompt(
                 snapshot: store.monthlySnapshot,
@@ -508,13 +513,13 @@ public final class AssistantService {
             }
 
             guard let completion else {
-                diagnostic = "claude r\(round) nil-completion"
+                diagnostic = "cloud r\(round) nil-completion"
                 break
             }
-            diagnostic = "claude r\(round) stop=\(completion.stopReason ?? "nil") text=\(completion.text.count) tools=\(completion.toolUses.count)"
+            diagnostic = "cloud r\(round) stop=\(completion.stopReason ?? "nil") text=\(completion.text.count) tools=\(completion.toolUses.count)"
 
             if completion.needsToolExecution && round < maxToolRounds {
-                self.wireHistory.append(.assistant(blocks: completion.assistantBlocks))
+                self.wireHistory.append(completion.assistantMessage)
                 self.statusLabel = L10n.text(
                     lang,
                     en: "Updating your Tally data…",

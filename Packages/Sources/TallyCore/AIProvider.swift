@@ -5,6 +5,7 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable, Hashable, S
     case auto
     case appleIntelligence = "apple"
     case claude
+    case openAI = "openai"
 
     public var id: String { rawValue }
 
@@ -16,6 +17,8 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable, Hashable, S
             return L10n.text(language, en: "Apple Intelligence", vi: "Apple Intelligence", zh: "Apple 智能")
         case .claude:
             return "Claude (Anthropic)"
+        case .openAI:
+            return "GPT (OpenAI)"
         }
     }
 
@@ -27,6 +30,8 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable, Hashable, S
             return L10n.text(language, en: "Apple Intelligence", vi: "Apple Intelligence", zh: "Apple 智能")
         case .claude:
             return "Claude"
+        case .openAI:
+            return "GPT"
         }
     }
 
@@ -35,9 +40,9 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable, Hashable, S
         case .auto:
             return L10n.text(
                 language,
-                en: "Uses on-device Apple Intelligence for fast Siri & alert parsing, and Claude for deep chat when configured.",
-                vi: "Dùng Apple Intelligence trên máy cho Siri & đọc thông báo nhanh, và Claude cho chat chuyên sâu nếu có API key.",
-                zh: "Siri 与通知解析优先使用本地 Apple 智能，配置密钥后深度对话使用 Claude。"
+                en: "Uses on-device Apple Intelligence for fast Siri & alert parsing, and Claude or GPT for deep chat when configured.",
+                vi: "Dùng Apple Intelligence trên máy cho Siri & đọc thông báo nhanh, và Claude hoặc GPT cho chat chuyên sâu nếu có API key.",
+                zh: "Siri 与通知解析优先使用本地 Apple 智能，配置密钥后深度对话使用 Claude 或 GPT。"
             )
         case .appleIntelligence:
             return L10n.text(
@@ -52,6 +57,13 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable, Hashable, S
                 en: "Uses Anthropic Claude API for all chat, Siri, and parsing. Best for complex multi-item analysis.",
                 vi: "Dùng Anthropic Claude API cho mọi tác vụ chat, Siri và phân tích. Tốt nhất cho phân tích sâu.",
                 zh: "全部对话、Siri 与解析均使用 Anthropic Claude API，适合复杂分析。"
+            )
+        case .openAI:
+            return L10n.text(
+                language,
+                en: "Uses the OpenAI API for all chat, Siri, and parsing, with GPT-6.2 Sol or GPT-6.3 Astra.",
+                vi: "Dùng OpenAI API cho mọi tác vụ chat, Siri và phân tích, với GPT-6.2 Sol hoặc GPT-6.3 Astra.",
+                zh: "全部对话、Siri 与解析均使用 OpenAI API，可选 GPT-6.2 Sol 或 GPT-6.3 Astra。"
             )
         }
     }
@@ -68,4 +80,30 @@ public enum AIRequestPurpose: Hashable, Sendable {
 public enum ResolvedAIBackend: String, Hashable, Sendable {
     case appleIntelligence
     case claude
+    case openAI
+}
+
+extension AIProvider {
+    /// The backend for a request given what is set up on this device, or `nil` when nothing the
+    /// user chose is ready. Auto prefers on-device parsing and cloud chat, Claude before GPT.
+    public func backend(
+        for purpose: AIRequestPurpose,
+        appleReady: Bool,
+        claudeReady: Bool,
+        openAIReady: Bool
+    ) -> ResolvedAIBackend? {
+        let apple: ResolvedAIBackend? = appleReady ? .appleIntelligence : nil
+        let claude: ResolvedAIBackend? = claudeReady ? .claude : nil
+        let openAI: ResolvedAIBackend? = openAIReady ? .openAI : nil
+        switch self {
+        case .appleIntelligence: return apple
+        case .claude: return claude
+        case .openAI: return openAI
+        case .auto:
+            switch purpose {
+            case .parsing, .siri: return apple ?? claude ?? openAI
+            case .assistantChat: return claude ?? openAI ?? apple
+            }
+        }
+    }
 }

@@ -358,9 +358,9 @@ public struct AskTallyView: View {
             title: L10n.text(lang, en: "Set up AI Assistant", vi: "Thiết lập Trợ lý AI", zh: "设置 AI 助手"),
             message: L10n.text(
                 lang,
-                en: "Enable on-device Apple Intelligence or add your Anthropic API key in Settings to log expenses, set budgets, create savings goals, and chat about spending.",
-                vi: "Bật Apple Intelligence trên máy hoặc thêm Anthropic API key trong Cài đặt để chat ghi chi tiêu, đặt ngân sách, tạo mục tiêu tiết kiệm và hỏi đáp.",
-                zh: "开启本地 Apple 智能或在设置中添加 Anthropic API 密钥，即可通过对话记账、设置预算、创建存钱目标并分析家庭收支。"
+                en: "Enable on-device Apple Intelligence or add your Claude or OpenAI API key in Settings to log expenses, set budgets, create savings goals, and chat about spending.",
+                vi: "Bật Apple Intelligence trên máy hoặc thêm Claude hoặc OpenAI API key trong Cài đặt để chat ghi chi tiêu, đặt ngân sách, tạo mục tiêu tiết kiệm và hỏi đáp.",
+                zh: "开启本地 Apple 智能或在设置中添加 Claude 或 OpenAI API 密钥，即可通过对话记账、设置预算、创建存钱目标并分析家庭收支。"
             ),
             actionTitle: L10n.text(lang, en: "Open Settings", vi: "Mở Cài đặt", zh: "打开设置")
         ) {
@@ -405,9 +405,7 @@ public struct AskTallyView: View {
                                         .font(.appCaption)
                                         .foregroundStyle(Color.textSecondary)
                                     Tag(
-                                        text: backend == .appleIntelligence
-                                            ? L10n.text(lang, en: "Apple Intelligence", vi: "Apple Intelligence", zh: "Apple 智能")
-                                            : settings.model.name,
+                                        text: settings.modelName(for: backend),
                                         color: backend == .appleIntelligence ? .positive : .accent
                                     )
                                 }

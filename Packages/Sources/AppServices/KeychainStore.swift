@@ -2,10 +2,15 @@ import ClaudeKit
 import Foundation
 import Security
 
-/// Stores the Anthropic API key securely in the Keychain (iCloud Keychain synchronizable on
+/// Stores the Anthropic and OpenAI API keys (one item each) securely in the Keychain (iCloud Keychain synchronizable on
 /// signed devices, local Keychain fallback on unsigned builds). Never logged or synced in CloudKit.
 public enum KeychainStore {
-    private static let service = "com.ldakhoa.tally.anthropic"
+    private static func service(_ vendor: AIVendor) -> String {
+        switch vendor {
+        case .anthropic: return "com.ldakhoa.tally.anthropic"
+        case .openAI: return "com.ldakhoa.tally.openai"
+        }
+    }
     private static let account = "api-key"
 
     public struct Saved: Equatable, Sendable {
@@ -13,21 +18,21 @@ public enum KeychainStore {
         public var details: APIKeyDetails
     }
 
-    private static func query(_ kind: APIKeyKeychain.Kind) -> [String: Any] {
-        APIKeyKeychain.query(kind, service: service, account: account)
+    private static func query(_ kind: APIKeyKeychain.Kind, _ vendor: AIVendor) -> [String: Any] {
+        APIKeyKeychain.query(kind, service: service(vendor), account: account)
     }
 
-    public static func saved() -> Saved? {
+    public static func saved(_ vendor: AIVendor = .anthropic) -> Saved? {
         for kind in APIKeyKeychain.kinds() {
-            if let attrs = attributes(kind) {
+            if let attrs = attributes(kind, vendor) {
                 return Saved(kind: kind, details: APIKeyDetails.decode(attrs[kSecAttrGeneric as String] as? Data))
             }
         }
         return nil
     }
 
-    private static func attributes(_ kind: APIKeyKeychain.Kind) -> [String: Any]? {
-        var q = query(kind)
+    private static func attributes(_ kind: APIKeyKeychain.Kind, _ vendor: AIVendor) -> [String: Any]? {
+        var q = query(kind, vendor)
         q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -35,9 +40,9 @@ public enum KeychainStore {
         return item as? [String: Any] ?? [:]
     }
 
-    public static func readAPIKeyForRequest() -> (key: String, workspaceID: String?)? {
+    public static func readAPIKeyForRequest(_ vendor: AIVendor = .anthropic) -> (key: String, workspaceID: String?)? {
         for kind in APIKeyKeychain.kinds() {
-            var q = query(kind)
+            var q = query(kind, vendor)
             q[kSecReturnData as String] = true
             q[kSecReturnAttributes as String] = true
             q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -55,11 +60,11 @@ public enum KeychainStore {
     }
 
     @discardableResult
-    public static func saveAPIKey(_ key: String, workspaceID: String) -> Bool {
-        deleteAPIKey()
+    public static func saveAPIKey(_ key: String, workspaceID: String = "", vendor: AIVendor = .anthropic) -> Bool {
+        deleteAPIKey(vendor)
         let details = APIKeyDetails(hint: APIKeyDetails.hint(for: key), workspaceID: workspaceID)
         for kind in APIKeyKeychain.kinds() {
-            var q = query(kind)
+            var q = query(kind, vendor)
             q[kSecValueData as String] = Data(key.utf8)
             q[kSecAttrGeneric as String] = details.encoded
             for (k, v) in APIKeyKeychain.addAttributes(kind) { q[k] = v }
@@ -75,12 +80,12 @@ public enum KeychainStore {
         guard var saved = saved() else { return false }
         saved.details.workspaceID = id
         let update = [kSecAttrGeneric as String: saved.details.encoded]
-        return SecItemUpdate(query(saved.kind) as CFDictionary, update as CFDictionary) == errSecSuccess
+        return SecItemUpdate(query(saved.kind, .anthropic) as CFDictionary, update as CFDictionary) == errSecSuccess
     }
 
-    public static func deleteAPIKey() {
+    public static func deleteAPIKey(_ vendor: AIVendor = .anthropic) {
         for kind in APIKeyKeychain.kinds() {
-            SecItemDelete(query(kind) as CFDictionary)
+            SecItemDelete(query(kind, vendor) as CFDictionary)
         }
     }
 

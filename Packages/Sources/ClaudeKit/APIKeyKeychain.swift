@@ -47,7 +47,7 @@ public struct APIKeyDetails: Codable, Hashable, Sendable {
     }
 
     public static func hint(for key: String) -> String {
-        let prefix = key.hasPrefix("sk-ant-") ? "sk-ant-" : ""
+        let prefix = ["sk-ant-", "sk-proj-"].first(where: key.hasPrefix) ?? ""
         return prefix + "…" + String(key.suffix(4))
     }
 
@@ -79,7 +79,7 @@ public enum ConnectionCheck {
         effort: .low
     )
 
-    public static func run(_ client: any AIClient) async throws -> Outcome {
+    public static func run(_ client: any AIClient, vendor: AIVendor = .anthropic) async throws -> Outcome {
         do {
             let completion = try await client.complete(request)
             return .connected(model: completion.model)
@@ -87,6 +87,9 @@ public enum ConnectionCheck {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
+            if let error = error as? ClaudeError {
+                return .failed(error.localizedMessage(in: .english, vendor: vendor))
+            }
             if let error = error as? LocalizedError, let description = error.errorDescription {
                 return .failed(description)
             }
